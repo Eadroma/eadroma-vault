@@ -248,7 +248,7 @@ fn start(app: &gtk::Application) {
         .application(app)
         .title("Eadroma Vault")
         .decorated(false)
-        .resizable(false)
+        .resizable(gtk4_layer_shell::is_supported())
         .build();
     if gtk4_layer_shell::is_supported() {
         win.init_layer_shell();
@@ -256,8 +256,9 @@ fn start(app: &gtk::Application) {
         win.set_layer(Layer::Overlay);
         win.set_anchor(Edge::Top, true);
         win.set_anchor(Edge::Right, true);
-        win.set_margin(Edge::Top, 42);
-        win.set_margin(Edge::Right, 20);
+        win.set_anchor(Edge::Left, true);
+        win.set_anchor(Edge::Bottom, true);
+        win.set_exclusive_zone(-1);
         win.set_keyboard_mode(KeyboardMode::OnDemand);
     }
     let css = gtk::CssProvider::new();
@@ -286,7 +287,34 @@ fn start(app: &gtk::Application) {
     main.append(&bar);
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 9);
     main.append(&panel);
-    win.set_child(Some(&main));
+    if gtk4_layer_shell::is_supported() {
+        // A separate hit target behind the panel keeps clicks on its children intact.
+        let overlay = gtk::Overlay::new();
+        let outside = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let tap = gtk::GestureClick::new();
+        tap.set_button(0);
+        let weak = win.downgrade();
+        tap.connect_released(move |_, _, _, _| {
+            if let Some(window) = weak.upgrade() {
+                window.hide()
+            }
+        });
+        outside.add_controller(tap);
+        overlay.set_child(Some(&outside));
+        main.set_halign(gtk::Align::End);
+        main.set_valign(gtk::Align::Start);
+        main.set_margin_top(42);
+        main.set_margin_end(20);
+        overlay.add_overlay(&main);
+        win.set_child(Some(&overlay));
+    } else {
+        win.set_child(Some(&main));
+        win.connect_is_active_notify(|w| {
+            if !w.is_active() {
+                w.hide()
+            }
+        });
+    }
     let password = gtk::PasswordEntry::builder()
         .placeholder_text("Mot de passe maître")
         .build();

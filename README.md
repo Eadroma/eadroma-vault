@@ -28,7 +28,7 @@ Le script installe un binaire et une entrée de menu dans votre dossier personne
 | Codes 2FA | Filtre les comptes dotés du champ `otp` |
 | Clic sur un compte | Copie le code actuel ou le mot de passe selon l’onglet |
 | ＋ ou ✎ | Crée ou modifie une entrée. Accepte une clé Base32 ou une URI `otpauth://totp/` |
-| Masquer ou Échap | Conserve la session en mémoire. Relancez le programme pour rouvrir le panneau |
+| Clic extérieur, Masquer ou Échap | Conserve la session en mémoire. Relancez le programme pour rouvrir le panneau |
 | Verrouiller | Termine le processus et sa session |
 
 Une copie porte l’indication de confidentialité KDE. Le panneau libère son presse-papiers après 15 secondes si la sélection n’a pas changé. Une autre application peut lire ou conserver le contenu pendant ce délai.
