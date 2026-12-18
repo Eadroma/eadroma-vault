@@ -1,0 +1,78 @@
+# Eadroma Vault
+
+[![CI](https://github.com/Eadroma/eadroma-vault/actions/workflows/ci.yml/badge.svg)](https://github.com/Eadroma/eadroma-vault/actions/workflows/ci.yml) · [Télécharger la version Linux](https://github.com/Eadroma/eadroma-vault/releases/latest)
+
+Un panneau GTK 4 en Rust pour retrouver un compte et copier son code temporaire sous Wayland. Les données restent dans un coffre KDBX local. Aucun compte en ligne ni application KeePassXC requis.
+
+> **Version expérimentale.** Le code n’a pas fait l’objet d’un audit indépendant. Conservez une sauvegarde chiffrée hors du PC et vos codes de récupération avant de migrer. Pour les comptes critiques, privilégiez un second facteur séparé.
+
+## Installer sur Arch Linux ou Omarchy
+
+Le binaire x86-64 vise Arch Linux à jour. Installez les bibliothèques nécessaires et téléchargez les deux fichiers de la [dernière release](https://github.com/Eadroma/eadroma-vault/releases/latest) dans un même dossier.
+
+```bash
+sudo pacman -S --needed gtk4 gtk4-layer-shell
+sha256sum -c SHA256SUMS
+tar -xzf eadroma-vault-linux-x86_64.tar.gz
+cd eadroma-vault-linux-x86_64
+bash install.sh
+~/.local/bin/eadroma-vault
+```
+
+Le script installe un binaire et une entrée de menu dans votre dossier personnel. La somme de contrôle détecte une archive corrompue. Elle ne prouve pas l’identité de l’auteur.
+
+## Utilisation
+
+| Action | Résultat |
+| --- | --- |
+| Codes 2FA | Filtre les comptes dotés du champ `otp` |
+| Clic sur un compte | Copie le code actuel ou le mot de passe selon l’onglet |
+| ＋ ou ✎ | Crée ou modifie une entrée. Accepte une clé Base32 ou une URI `otpauth://totp/` |
+| Masquer ou Échap | Conserve la session en mémoire. Relancez le programme pour rouvrir le panneau |
+| Verrouiller | Termine le processus et sa session |
+
+Une copie porte l’indication de confidentialité KDE. Le panneau libère son presse-papiers après 15 secondes si la sélection n’a pas changé. Une autre application peut lire ou conserver le contenu pendant ce délai.
+
+## Importer un coffre
+
+Avant la création du coffre local, lancez le programme avec le chemin du fichier KDBX protégé par mot de passe. Utilisez son mot de passe actuel.
+
+```bash
+EADROMA_VAULT_IMPORT="$HOME/Documents/exemple.kdbx" ~/.local/bin/eadroma-vault
+```
+
+Répétez la commande jusqu’à la première sauvegarde. Celle-ci écrit un nouveau fichier dans `~/.local/share/eadroma-vault/vault.kdbx`. Le programme vérifie la relecture et les champs principaux avant le remplacement. Lors des modifications suivantes, la version précédente reste dans `vault.kdbx.bak`. Une modification concurrente détectée bloque l’écriture. Évitez les écritures simultanées.
+
+Les nouveaux coffres utilisent KDBX 4, AES-256 et Argon2id. Les fichiers clés, HOTP, les champs OTP propriétaires et les fonctions avancées des autres éditeurs ne sont pas pris en charge. Gardez le fichier original.
+
+## Empreinte et TPM 2.0 en option
+
+Sur un PC Linux avec systemd, TPM 2.0, Polkit et un lecteur configuré dans PAM, examinez les scripts fournis puis exécutez depuis le dossier extrait.
+
+```bash
+sudo bash biometric.sh
+```
+
+Cochez **Associer ce PC** et ouvrez le coffre avec le mot de passe maître une fois. Le composant privilégié protège une copie du mot de passe avec `systemd-creds`, une clé système et le TPM lié au PCR 7. Le fichier chiffré se trouve sous `/var/lib/eadroma-vault`. Polkit demande une authentification locale pour le restituer. Le système peut aussi accepter le mot de passe du compte. Ne validez jamais une demande inattendue. Un changement de TPM ou de politique Secure Boot peut imposer une nouvelle association.
+
+Pour révoquer l’association, fermez le coffre puis lancez cette commande.
+
+```bash
+pkexec /usr/local/libexec/eadroma-unseal forget
+rm -f ~/.local/share/eadroma-vault/device-linked
+```
+
+**Masquer laisse le coffre déchiffré en mémoire.** Sur Omarchy, lancez avec `EADROMA_OMARCHY=1` pour terminer le processus au verrouillage détecté par le shell. Ailleurs, verrouillez manuellement avant de quitter le poste. Le mot de passe maître reste indispensable pour récupérer le coffre.
+
+## Compiler et tester
+
+```bash
+sudo pacman -S --needed base-devel rust gtk4-layer-shell
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+bash packaging/archive.sh
+```
+
+La CI vérifie le code, exécute notamment le vecteur TOTP de la RFC 6238 et les tests de sauvegarde, puis produit une archive dans `dist/`. Les signalements de bogues doivent utiliser uniquement des données fictives.

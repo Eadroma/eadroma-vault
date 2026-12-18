@@ -1,0 +1,423 @@
+mod device;
+mod vault;
+use gtk::{gdk, glib, prelude::*};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use vault::{Vault, otp};
+use zeroize::Zeroizing;
+type Session = Rc<RefCell<(Vault, Zeroizing<String>)>>;
+fn clear(panel: &gtk::Box) {
+    while let Some(w) = panel.first_child() {
+        panel.remove(&w)
+    }
+}
+fn label(text: &str) -> gtk::Label {
+    let l = gtk::Label::new(Some(text));
+    l.set_wrap(true);
+    l.set_xalign(0.);
+    l
+}
+fn button(text: &str, f: impl Fn() + 'static) -> gtk::Button {
+    let b = gtk::Button::with_label(text);
+    b.connect_clicked(move |_| f());
+    b
+}
+fn copy(text: &str) -> bool {
+    let Some(display) = gdk::Display::default() else {
+        return false;
+    };
+    let cb = display.clipboard();
+    let provider = gdk::ContentProvider::new_union(&[
+        gdk::ContentProvider::for_bytes(
+            "x-kde-passwordManagerHint",
+            &glib::Bytes::from_static(b"secret"),
+        ),
+        gdk::ContentProvider::for_bytes(
+            "text/plain;charset=utf-8",
+            &glib::Bytes::from(text.as_bytes()),
+        ),
+        gdk::ContentProvider::for_bytes("text/plain", &glib::Bytes::from(text.as_bytes())),
+    ]);
+    if cb.set_content(Some(&provider)).is_err() {
+        return false;
+    }
+    glib::timeout_add_local_once(Duration::from_secs(15), move || {
+        if cb.content().as_ref() == Some(&provider) {
+            let _ = cb.set_content(None::<&gdk::ContentProvider>);
+        }
+    });
+    true
+}
+fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
+    clear(panel);
+    let name = gtk::Entry::builder()
+        .placeholder_text("Nom du compte")
+        .build();
+    let user = gtk::Entry::builder()
+        .placeholder_text("Identifiant")
+        .build();
+    let pass = gtk::PasswordEntry::builder()
+        .placeholder_text("Mot de passe · vide pour conserver")
+        .show_peek_icon(true)
+        .build();
+    let seed = gtk::PasswordEntry::builder()
+        .placeholder_text("Clé 2FA ou URI otpauth · facultatif")
+        .build();
+    let id = index.and_then(|i| {
+        let s = session.borrow();
+        let e = s.0.db.iter_all_entries().nth(i)?;
+        name.set_text(e.get_title().unwrap_or(""));
+        user.set_text(e.get_username().unwrap_or(""));
+        Some(e.id())
+    });
+    panel.append(&name);
+    panel.append(&user);
+    panel.append(&pass);
+    panel.append(&seed);
+    let msg = label("Les champs secrets vides restent inchangés.");
+    panel.append(&msg);
+    let p = panel.clone();
+    let ses = session.clone();
+    panel.append(&button("Enregistrer", move || {
+        if name.text().trim().is_empty() {
+            msg.set_text("Nom requis");
+            return;
+        }
+        if !seed.text().is_empty() && otp(seed.text().as_str()).is_none() {
+            msg.set_text("Clé TOTP invalide");
+            return;
+        }
+        let mut s = ses.borrow_mut();
+        let (v, pw) = &mut *s;
+        let key = id.unwrap_or_else(|| v.db.root_mut().add_entry().id());
+        {
+            let Some(mut e) = v.db.entry_mut(key) else {
+                return;
+            };
+            e.set_unprotected("Title", name.text().as_str());
+            e.set_unprotected("UserName", user.text().as_str());
+            if !pass.text().is_empty() {
+                e.set_protected("Password", pass.text().as_str());
+            }
+            if !seed.text().is_empty() {
+                let raw = seed.text();
+                let uri = if raw.starts_with("otpauth://") {
+                    raw.to_string()
+                } else {
+                    format!(
+                        "otpauth://totp/Vault?secret={}",
+                        raw.replace(' ', "").to_ascii_uppercase()
+                    )
+                };
+                e.set_protected("otp", uri);
+            }
+        }
+        if v.save(pw).is_err() {
+            clear(&p);
+            p.append(&label(
+                "Écriture refusée. Ferme et rouvre le coffre pour recharger le fichier.",
+            ));
+            return;
+        }
+        drop(s);
+        list(&p, ses.clone(), true)
+    }));
+    let p = panel.clone();
+    panel.append(&button("Annuler", move || list(&p, session.clone(), true)));
+}
+fn list(panel: &gtk::Box, s: Session, two: bool) {
+    clear(panel);
+    let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    for (title, mode) in [("Codes 2FA", true), ("Mots de passe", false)] {
+        let p = panel.clone();
+        let session = s.clone();
+        let b = button(title, move || list(&p, session.clone(), mode));
+        if mode == two {
+            b.add_css_class("on")
+        }
+        tabs.append(&b);
+    }
+    let p = panel.clone();
+    let ses = s.clone();
+    tabs.append(&button("＋", move || editor(&p, ses.clone(), None)));
+    panel.append(&tabs);
+    let filter = gtk::SearchEntry::new();
+    filter.set_placeholder_text(Some("Rechercher un compte"));
+    panel.append(&filter);
+    let rows = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    let sc = gtk::ScrolledWindow::builder()
+        .child(&rows)
+        .min_content_height(215)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    panel.append(&sc);
+    let msg = label("Un clic pour copier · effacement après 15 s");
+    panel.append(&msg);
+    let state = s.borrow();
+    let db = &state.0.db;
+    let bin = db.recycle_bin().map(|g| g.id());
+    let mut items = vec![];
+    for (i, e) in db.iter_all_entries().enumerate() {
+        if let Some(b) = bin {
+            let mut g = Some(e.parent().id());
+            let mut deleted = false;
+            while let Some(group) = g {
+                if group == b {
+                    deleted = true;
+                    break;
+                }
+                g = db.group(group).and_then(|v| v.parent().map(|p| p.id()))
+            }
+            if deleted {
+                continue;
+            }
+        }
+        if two && e.get_raw_otp_value().is_none() {
+            continue;
+        }
+        let title = format!(
+            "{}   {}",
+            e.get_title().unwrap_or("Sans titre"),
+            e.get_username().unwrap_or("")
+        );
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let session = s.clone();
+        let message = msg.clone();
+        let key = e.id();
+        let b = button("", move || {
+            let st = session.borrow();
+            let Some(ent) = st.0.db.entry(key) else {
+                return;
+            };
+            let value = if two {
+                ent.get_raw_otp_value()
+                    .and_then(otp)
+                    .map(|t| t.generate_current().to_string())
+            } else {
+                ent.get_password().map(str::to_string)
+            };
+            let Some(v) = value.filter(|v| !v.is_empty()).map(Zeroizing::new) else {
+                message.set_text("Secret absent ou format non pris en charge");
+                return;
+            };
+            message.set_text(if copy(&v) {
+                "Copié · disponible pendant 15 s maximum"
+            } else {
+                "Copie impossible"
+            });
+        });
+        let text = label(&title);
+        text.set_wrap(false);
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.set_max_width_chars(28);
+        b.set_child(Some(&text));
+        b.set_hexpand(true);
+        row.append(&b);
+        let p = panel.clone();
+        let ses = s.clone();
+        row.append(&button("✎", move || editor(&p, ses.clone(), Some(i))));
+        rows.append(&row);
+        items.push((title.to_lowercase(), row));
+    }
+    if items.is_empty() {
+        msg.set_text("Aucune entrée · utilise ＋ pour en ajouter une")
+    }
+    filter.connect_search_changed(move |f| {
+        let q = f.text().to_lowercase();
+        for (t, r) in &items {
+            r.set_visible(t.contains(&q))
+        }
+    });
+}
+fn start(app: &gtk::Application) {
+    if let Some(w) = app.windows().first() {
+        w.present();
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let path = home.join(".local/share/eadroma-vault/vault.kdbx");
+    let src = std::env::var_os("EADROMA_VAULT_IMPORT").map(PathBuf::from);
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        app.quit();
+        return;
+    }
+    let new = !path.exists() && src.is_none();
+    let win = gtk::ApplicationWindow::builder()
+        .application(app)
+        .title("Eadroma Vault")
+        .decorated(false)
+        .resizable(false)
+        .build();
+    if gtk4_layer_shell::is_supported() {
+        win.init_layer_shell();
+        win.set_namespace(Some("eadroma-vault"));
+        win.set_layer(Layer::Overlay);
+        win.set_anchor(Edge::Top, true);
+        win.set_anchor(Edge::Right, true);
+        win.set_margin(Edge::Top, 42);
+        win.set_margin(Edge::Right, 20);
+        win.set_keyboard_mode(KeyboardMode::OnDemand);
+    }
+    let css = gtk::CssProvider::new();
+    css.load_from_data(include_str!("glass.css"));
+    gtk::style_context_add_provider_for_display(
+        &gtk::prelude::WidgetExt::display(&win),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let main = gtk::Box::new(gtk::Orientation::Vertical, 13);
+    main.add_css_class("glass");
+    main.set_width_request(380);
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let title = label("VAULT");
+    title.add_css_class("title");
+    title.set_hexpand(true);
+    bar.append(&title);
+    let a = app.clone();
+    let w = win.downgrade();
+    bar.append(&button("Masquer", move || {
+        if let Some(w) = w.upgrade() {
+            w.hide()
+        }
+    }));
+    bar.append(&button("Verrouiller", move || a.quit()));
+    main.append(&bar);
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 9);
+    main.append(&panel);
+    win.set_child(Some(&main));
+    let password = gtk::PasswordEntry::builder()
+        .placeholder_text("Mot de passe maître")
+        .build();
+    let confirm = gtk::PasswordEntry::builder()
+        .placeholder_text("Confirme le mot de passe")
+        .build();
+    let message = label(if new {
+        "Crée ton coffre local · 14 caractères minimum"
+    } else {
+        "Déverrouille le coffre de cette session"
+    });
+    panel.append(&message);
+    panel.append(&password);
+    if new {
+        panel.append(&confirm)
+    }
+    let link = gtk::CheckButton::with_label("Associer ce PC · TPM et empreinte");
+    let linked = home.join(".local/share/eadroma-vault/device-linked");
+    let biometric = device::supported();
+    if biometric {
+        panel.append(&link)
+    }
+    let supplied = Rc::new(RefCell::new(None));
+    let input = supplied.clone();
+    let p = panel.clone();
+    let field = password.clone();
+    let confirm_enter = confirm.clone();
+    let submit = button(
+        if new {
+            "Créer le coffre"
+        } else {
+            "Déverrouiller"
+        },
+        move || {
+            let pw = input
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| Zeroizing::new(field.text().to_string()));
+            field.set_text("");
+            let result = if new {
+                if pw.chars().count() < 14 || **pw != *confirm.text() {
+                    confirm.set_text("");
+                    message.set_text("Vérifie la longueur et la confirmation");
+                    return;
+                }
+                confirm.set_text("");
+                Vault::create(path.clone(), &pw)
+            } else {
+                Vault::open(path.clone(), src.clone(), &pw)
+            };
+            match result {
+                Ok(v) => {
+                    let failed = biometric
+                        && link.is_active()
+                        && (device::request("seal", Some(&pw)).is_none()
+                            || std::fs::write(&linked, b"linked").is_err());
+                    let session = Rc::new(RefCell::new((v, pw)));
+                    list(&p, session, true);
+                    if failed {
+                        p.append(&label("Association refusée ou TPM indisponible."))
+                    }
+                }
+                Err(e) => message.set_text(e),
+            }
+        },
+    );
+    submit.add_css_class("on");
+    panel.append(&submit);
+    if biometric
+        && home
+            .join(".local/share/eadroma-vault/device-linked")
+            .exists()
+    {
+        let b = submit.clone();
+        let note = label("");
+        let n = note.clone();
+        let fingerprint = button("Déverrouiller avec mon empreinte", move || {
+            if let Some(value) = device::request("open", None) {
+                supplied.replace(Some(value));
+                b.emit_clicked()
+            } else {
+                n.set_text("Authentification annulée ou clé indisponible")
+            }
+        });
+        panel.prepend(&fingerprint);
+        panel.append(&note);
+    }
+    let b = submit.clone();
+    password.connect_activate(move |_| b.emit_clicked());
+    confirm_enter.connect_activate(move |_| submit.emit_clicked());
+    let ctrl = gtk::EventControllerKey::new();
+    let a = win.downgrade();
+    ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape
+            && let Some(w) = a.upgrade()
+        {
+            w.hide()
+        }
+        glib::Propagation::Proceed
+    });
+    win.add_controller(ctrl);
+    win.present();
+    password.grab_focus();
+}
+fn main() {
+    unsafe {
+        libc::umask(0o077);
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+    }
+    let app = gtk::Application::builder()
+        .application_id("io.github.eadroma.Vault")
+        .build();
+    app.connect_activate(start);
+    if std::env::var_os("EADROMA_OMARCHY").is_some() {
+        let a = app.clone();
+        glib::timeout_add_seconds_local(1, move || {
+            let unlocked = std::process::Command::new("/usr/bin/timeout")
+                .args(["2", "/usr/bin/omarchy-shell", "lock", "isLocked"])
+                .output()
+                .is_ok_and(|o| o.status.success() && o.stdout.trim_ascii() == b"false");
+            if unlocked {
+                glib::ControlFlow::Continue
+            } else {
+                a.quit();
+                glib::ControlFlow::Break
+            }
+        });
+    }
+    let lock = gtk::gio::SimpleAction::new("lock", None);
+    let a = app.clone();
+    lock.connect_activate(move |_, _| a.quit());
+    app.add_action(&lock);
+    app.run();
+}

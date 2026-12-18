@@ -1,0 +1,6 @@
+window {background:transparent;color:#ecf6ff;font:14px sans-serif;}
+.glass {background:rgba(9,15,37,.91);border:1px solid rgba(147,232,255,.62);border-radius:20px;padding:20px;}
+.title {color:#81edff;letter-spacing:1.6px;font-weight:bold;}
+button,entry,passwordentry,searchentry {color:#f4f6ff;background:rgba(163,198,255,.11);border-radius:10px;border:1px solid rgba(191,225,255,.13);padding:10px;box-shadow:none;}
+button:hover,button.on {background:rgba(38,220,255,.18);color:#97f6ff;border-color:#50cedf;}
+entry:focus-within,passwordentry:focus-within {border-color:#fa87ca;}

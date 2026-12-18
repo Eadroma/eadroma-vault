@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Eadroma Vault
+Exec=eadroma-vault
+Icon=dialog-password
+Categories=Utility;Security;
+Terminal=false

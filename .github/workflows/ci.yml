@@ -1,0 +1,24 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    steps:
+      - name: Dépendances Arch
+        run: pacman -Syu --noconfirm --needed git rust gtk4-layer-shell
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - run: bash packaging/archive.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eadroma-vault-linux-x86_64
+          path: dist/*

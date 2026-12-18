@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig>
+  <action id="io.github.eadroma.Vault.authenticate">
+    <description>Eadroma Vault · accès au secret local du coffre</description>
+    <message>Autoriser Eadroma Vault à enregistrer, utiliser ou retirer le secret du coffre sur cet ordinateur ?</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/eadroma-unseal</annotate>
+  </action>
+</policyconfig>
