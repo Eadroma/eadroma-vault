@@ -625,15 +625,14 @@ mod import_tests {
         imported.save("example").unwrap();
         assert_eq!(fs::read(original).unwrap(), before);
         let reopened = Vault::open(target, None, "example").unwrap();
-        assert!(
-            reopened
-                .db
-                .iter_all_entries()
-                .next()
-                .unwrap()
-                .get_raw_otp_value()
-                .and_then(otp)
-                .is_some()
-        );
+        // Entry order is not guaranteed: look for the entry with the `otp` field.
+        let otp_entry = reopened
+            .db
+            .iter_all_entries()
+            .find(|e| e.get_raw_otp_value().is_some())
+            .unwrap();
+        assert!(otp(otp_entry.get_raw_otp_value().unwrap()).is_some());
+        // Reopening the local vault is not an import: nothing is reported.
+        assert!(reopened.skipped.is_empty());
     }
 }
