@@ -122,9 +122,10 @@ fn keepass2_otp(e: &Entry) -> Option<Result<Totp, &'static str>> {
             .map_or(Ok(30), str::parse)
             .map_err(|_| INVALID)?;
         let algorithm = match field(e, KP_ALGORITHM) {
-            None | Some("HMAC-SHA-1") => Algorithm::SHA1,
-            Some("HMAC-SHA-256") => Algorithm::SHA256,
-            Some("HMAC-SHA-512") => Algorithm::SHA512,
+            None => Algorithm::SHA1,
+            Some(a) if a.eq_ignore_ascii_case("HMAC-SHA-1") => Algorithm::SHA1,
+            Some(a) if a.eq_ignore_ascii_case("HMAC-SHA-256") => Algorithm::SHA256,
+            Some(a) if a.eq_ignore_ascii_case("HMAC-SHA-512") => Algorithm::SHA512,
             Some(_) => return Err(INVALID),
         };
         from_secret(secret?, algorithm, digits, step)
@@ -184,12 +185,14 @@ fn decode_hex(v: &str) -> Option<Vec<u8>> {
 }
 /// Standard or URL-safe alphabet, padding optional.
 fn decode_base64(v: &str) -> Option<Vec<u8>> {
-    let v: Vec<u8> = v.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let v = v
+    let all: Vec<u8> = v.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let v = all
         .strip_suffix(b"==")
-        .or_else(|| v.strip_suffix(b"="))
-        .unwrap_or(&v);
-    if v.is_empty() || v.len() % 4 == 1 {
+        .or_else(|| all.strip_suffix(b"="))
+        .unwrap_or(&all);
+    // Padding, when present, must complete the last group of four.
+    let padded = v.len() < all.len();
+    if v.is_empty() || v.len() % 4 == 1 || (padded && !all.len().is_multiple_of(4)) {
         return None;
     }
     let (mut out, mut acc, mut bits) = (Vec::with_capacity(v.len() * 3 / 4), 0u32, 0);
@@ -656,6 +659,99 @@ mod tests {
         assert_eq!(decode_base64("TQ"), Some(b"M".to_vec()));
         assert_eq!(decode_base64("-_8"), Some(vec![0xfb, 0xff]));
         assert_eq!(decode_base64("T"), None);
+    }
+    #[test]
+    fn hex_decoder_edge_cases() {
+        // RFC 6238 SHA-1 key, "12345678901234567890".
+        let key = b"12345678901234567890".to_vec();
+        let hex = "3132333435363738393031323334353637383930";
+        assert_eq!(decode_hex(hex), Some(key.clone()));
+        assert_eq!(decode_hex(&hex.to_uppercase()), Some(key.clone()));
+        // Blanks anywhere are ignored, Unicode ones included.
+        assert_eq!(
+            decode_hex(" 3132 3334\t3536\n3738\u{a0}3930 3132333435363738 3930 "),
+            Some(key)
+        );
+        // Empty or blank.
+        assert_eq!(decode_hex(""), None);
+        assert_eq!(decode_hex(" \t\n"), None);
+        // Odd number of digits, with or without blanks.
+        assert_eq!(decode_hex("313"), None);
+        assert_eq!(decode_hex("31 3"), None);
+        assert_eq!(decode_hex(&hex[1..]), None);
+        // Invalid characters.
+        assert_eq!(decode_hex("0x31"), None);
+        assert_eq!(decode_hex("3g"), None);
+        assert_eq!(decode_hex("31-32"), None);
+        assert_eq!(decode_hex("31:32"), None);
+        assert_eq!(decode_hex("３１"), None);
+    }
+    #[test]
+    fn base64_decoder_edge_cases() {
+        // RFC 6238 SHA-1 key, "12345678901234567890" (20 bytes, one `=`).
+        let key = b"12345678901234567890".to_vec();
+        let b64 = "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=";
+        assert_eq!(decode_base64(b64), Some(key.clone()));
+        // Padding absent.
+        assert_eq!(decode_base64(&b64[..b64.len() - 1]), Some(key.clone()));
+        assert_eq!(decode_base64("TQ"), Some(b"M".to_vec()));
+        assert_eq!(decode_base64("TQ=="), Some(b"M".to_vec()));
+        // Padding in excess or incomplete.
+        assert_eq!(decode_base64(&format!("{b64}=")), None);
+        assert_eq!(decode_base64(&format!("{b64}==")), None);
+        assert_eq!(decode_base64("TWFu="), None);
+        assert_eq!(decode_base64("TWFu=="), None);
+        assert_eq!(decode_base64("TWE=="), None);
+        assert_eq!(decode_base64("TQ="), None);
+        assert_eq!(decode_base64("TQ==="), None);
+        assert_eq!(decode_base64("TQ=Q"), None);
+        assert_eq!(decode_base64("TQ==TQ=="), None);
+        // ASCII blanks anywhere are ignored, padding included.
+        assert_eq!(
+            decode_base64(" MTIz NDU2\tNzg5\nMDEy\r\nMzQ1Njc4OTA = "),
+            Some(key)
+        );
+        // Empty, blank or padding alone.
+        assert_eq!(decode_base64(""), None);
+        assert_eq!(decode_base64(" \t\n"), None);
+        assert_eq!(decode_base64("="), None);
+        assert_eq!(decode_base64("=="), None);
+        assert_eq!(decode_base64("===="), None);
+        // Invalid characters.
+        assert_eq!(decode_base64("MTIz*"), None);
+        assert_eq!(decode_base64("MTI."), None);
+        assert_eq!(decode_base64("MTIzé"), None);
+        assert_eq!(decode_base64("MTIz\u{a0}NDU2"), None);
+    }
+    #[test]
+    fn keepass2_algorithm_ignores_case() {
+        let sha1 = |a| entry_code(&[("TimeOtp-Secret-Base32", RFC), ("TimeOtp-Algorithm", a)]);
+        assert_eq!(sha1("hmac-sha-1"), "287082");
+        assert_eq!(sha1(" Hmac-Sha-1 "), "287082");
+        for a in ["hmac-sha-256", "HMAC-sha-256", "Hmac-Sha-256"] {
+            let code = entry_code(&[
+                ("TimeOtp-Secret", "12345678901234567890123456789012"),
+                ("TimeOtp-Algorithm", a),
+                ("TimeOtp-Length", "8"),
+            ]);
+            assert_eq!(code, "46119246");
+        }
+        let sha512 = entry_code(&[
+            (
+                "TimeOtp-Secret",
+                "1234567890123456789012345678901234567890123456789012345678901234",
+            ),
+            ("TimeOtp-Algorithm", "hmac-sha-512"),
+            ("TimeOtp-Length", "8"),
+        ]);
+        assert_eq!(sha512, "90693936");
+        let err = |a| {
+            otp_of(&[("TimeOtp-Secret-Base32", RFC), ("TimeOtp-Algorithm", a)])
+                .unwrap()
+                .err()
+        };
+        assert_eq!(err("hmac-sha256"), Some(INVALID));
+        assert_eq!(err("sha-256"), Some(INVALID));
     }
     #[test]
     fn countdown_and_next_code() {
