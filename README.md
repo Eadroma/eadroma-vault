@@ -30,7 +30,8 @@ Le script installe un binaire et une entrée de menu dans votre dossier personne
 | Clic sur un mot de passe | Copie le mot de passe, sans saisie : après le masquage, le focus pourrait aller à une autre fenêtre |
 | ＋ ou ✎ | Crée ou modifie une entrée. Accepte une clé Base32 ou une URI `otpauth://totp/` |
 | Clic extérieur, Masquer ou Échap | Conserve la session en mémoire. Relancez le programme pour rouvrir le panneau |
-| Verrouiller | Termine le processus et sa session |
+| Verrouiller | Termine le processus et sa session, comme le verrouillage automatique et le verrouillage d’Omarchy |
+| Verrouillage automatique | Termine le processus après 5 minutes sans action sur le panneau visible, ou 2 minutes après le masquage. Une touche, un clic ou un mouvement de souris sur le panneau remet le délai à zéro |
 
 Une copie porte l’indication de confidentialité KDE. Le panneau libère son presse-papiers après 15 secondes si la sélection n’a pas changé. Une autre application peut lire ou conserver le contenu pendant ce délai.
 
@@ -63,7 +64,7 @@ pkexec /usr/local/libexec/eadroma-unseal forget
 rm -f ~/.local/share/eadroma-vault/device-linked
 ```
 
-**Masquer laisse le coffre déchiffré en mémoire.** Sur Omarchy, lancez avec `EADROMA_OMARCHY=1` pour terminer le processus au verrouillage détecté par le shell. Ailleurs, verrouillez manuellement avant de quitter le poste. Le mot de passe maître reste indispensable pour récupérer le coffre.
+**Masquer laisse le coffre déchiffré en mémoire, environ 2 minutes.** Sur Omarchy, lancez avec `EADROMA_OMARCHY=1` pour terminer aussi le processus dès que `omarchy-shell lock isLocked` répond exactement `true`. Une erreur, un délai dépassé ou une autre réponse ne ferment pas le coffre : le verrouillage automatique prend alors le relais. Ailleurs, verrouillez manuellement avant de quitter le poste. Le mot de passe maître reste indispensable pour récupérer le coffre.
 
 ## Compiler et tester
 
@@ -75,5 +76,7 @@ cargo test --locked
 cargo build --locked --release
 bash packaging/archive.sh
 ```
+
+Pour vérifier le verrouillage automatique sans attendre, un build de débogage (`cargo build`) lit `EADROMA_VAULT_TEST_IDLE_SECS=visible,masqué`, en secondes, par exemple `20,10`. Cette variable est réservée aux tests : le build de production (`--release`) l’ignore et garde 5 et 2 minutes.
 
 La CI vérifie le code, exécute notamment le vecteur TOTP de la RFC 6238 et les tests de sauvegarde, puis produit une archive dans `dist/`. Les signalements de bogues doivent utiliser uniquement des données fictives.
