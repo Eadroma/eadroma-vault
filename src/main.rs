@@ -259,10 +259,52 @@ fn linked_path() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
         .join(".local/share/eadroma-vault/device-linked")
 }
+/// What « Dissocier ce PC » did.
+#[derive(Debug, PartialEq)]
+enum Unlink {
+    /// `forget` refused or failed: the sealed copy and the marker stay.
+    Kept,
+    /// Sealed copy erased and marker gone.
+    Unlinked,
+    /// Sealed copy erased, but the marker could not be removed.
+    MarkerLeft,
+}
+/// Outcome of an unlink from the helper's answer and, when it succeeded, the marker removal.
+/// A marker already absent counts as removed.
+fn unlink_outcome(forget_ok: bool, removed: std::io::Result<()>) -> Unlink {
+    match removed {
+        _ if !forget_ok => Unlink::Kept,
+        Ok(()) => Unlink::Unlinked,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Unlink::Unlinked,
+        Err(_) => Unlink::MarkerLeft,
+    }
+}
+/// Message for an unlink outcome; it names the marker path, never a secret.
+fn unlink_message(outcome: &Unlink, linked: &Path) -> String {
+    match outcome {
+        Unlink::Kept => "Dissociation annulée ou impossible · le PC reste associé".into(),
+        Unlink::Unlinked => {
+            "PC dissocié · le mot de passe maître sera demandé au prochain lancement".into()
+        }
+        Unlink::MarkerLeft => format!(
+            "Clé révoquée · le mot de passe maître sera demandé au prochain lancement. \
+             Le fichier {} n’a pas pu être supprimé : supprime-le à la main.",
+            linked.display()
+        ),
+    }
+}
 /// Unlinks this PC: `forget` runs the privileged helper and reports success. The marker is
 /// removed only then, so a cancelled Polkit prompt leaves the PC linked.
-fn forget_device(forget: impl FnOnce() -> bool, linked: &Path) -> bool {
-    forget() && std::fs::remove_file(linked).is_ok()
+fn forget_device(forget: impl FnOnce() -> bool, linked: &Path) -> Unlink {
+    if forget() {
+        unlink_outcome(true, std::fs::remove_file(linked))
+    } else {
+        Unlink::Kept
+    }
+}
+/// Editor message for a rejected 2FA key: the field was emptied before the check.
+fn seed_error(e: &str) -> String {
+    format!("{e} · la clé saisie a été effacée")
 }
 fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     clear(panel);
@@ -315,7 +357,7 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
             match seed_uri(&new_seed) {
                 Ok(uri) => Some(uri),
                 Err(e) => {
-                    msg.set_text(e);
+                    msg.set_text(&seed_error(e));
                     return;
                 }
             }
@@ -642,14 +684,15 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let ses = s.clone();
         let message = msg.clone();
         panel.append(&button("Dissocier ce PC", move || {
-            if forget_device(|| device::request("forget", None).is_some(), &linked) {
-                // Rebuilt without this button; the fingerprint button is gone at next launch.
-                list(&p, ses.clone(), two);
-                p.append(&label(
-                    "PC dissocié · le mot de passe maître sera demandé au prochain lancement",
-                ));
+            let outcome = forget_device(|| device::request("forget", None).is_some(), &linked);
+            let text = unlink_message(&outcome, &linked);
+            if outcome == Unlink::Kept {
+                message.set_text(&text);
             } else {
-                message.set_text("Dissociation annulée ou impossible · le PC reste associé");
+                // Rebuilt from the marker: without this button once it is gone. The unlock
+                // screen, and its fingerprint button, only come back with a new process.
+                list(&p, ses.clone(), two);
+                p.append(&label(&text));
             }
         }));
     }
@@ -1064,14 +1107,72 @@ mod tests {
         std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
         std::fs::write(&linked, b"linked").unwrap();
         // Cancelled or failed: the PC stays linked.
-        assert!(!forget_device(run("/usr/bin/false"), &linked));
-        assert!(!forget_device(run("/nonexistent/eadroma-unseal"), &linked));
+        assert_eq!(forget_device(run("/usr/bin/false"), &linked), Unlink::Kept);
+        let missing = run("/nonexistent/eadroma-unseal");
+        assert_eq!(forget_device(missing, &linked), Unlink::Kept);
         assert!(linked.exists());
         // Success: the marker goes.
-        assert!(forget_device(run("/usr/bin/true"), &linked));
+        assert_eq!(
+            forget_device(run("/usr/bin/true"), &linked),
+            Unlink::Unlinked
+        );
         assert!(!linked.exists());
-        // Nothing left to remove: reported as a failure.
-        assert!(!forget_device(run("/usr/bin/true"), &linked));
+        // Nothing left to remove: still unlinked.
+        assert_eq!(
+            forget_device(run("/usr/bin/true"), &linked),
+            Unlink::Unlinked
+        );
+    }
+    #[test]
+    fn unlink_outcome_three_cases() {
+        use std::io::{Error, ErrorKind};
+        let denied = || Err(Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(unlink_outcome(false, Ok(())), Unlink::Kept);
+        assert_eq!(unlink_outcome(false, denied()), Unlink::Kept);
+        assert_eq!(unlink_outcome(true, Ok(())), Unlink::Unlinked);
+        let gone = Err(Error::from(ErrorKind::NotFound));
+        assert_eq!(unlink_outcome(true, gone), Unlink::Unlinked);
+        assert_eq!(unlink_outcome(true, denied()), Unlink::MarkerLeft);
+        let linked = Path::new("/home/test/.local/share/eadroma-vault/device-linked");
+        let left = unlink_message(&Unlink::MarkerLeft, linked);
+        assert!(left.contains("Clé révoquée") && left.contains(&*linked.to_string_lossy()));
+        assert!(unlink_message(&Unlink::Kept, linked).contains("reste associé"));
+        assert!(unlink_message(&Unlink::Unlinked, linked).starts_with("PC dissocié"));
+    }
+    #[test]
+    fn forget_leaves_the_marker_in_a_read_only_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".local/share/eadroma-vault");
+        std::fs::create_dir_all(&dir).unwrap();
+        let linked = dir.join("device-linked");
+        std::fs::write(&linked, b"linked").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let helper = || {
+            Command::new("/usr/bin/true")
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let outcome = forget_device(helper, &linked);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root (the CI container) ignores the folder permissions and removes the marker.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            assert_eq!(outcome, Unlink::Unlinked);
+        } else {
+            assert_eq!(outcome, Unlink::MarkerLeft);
+            assert!(linked.exists());
+        }
+        // A removal that fails for root too: the marker is a folder.
+        let _ = std::fs::remove_file(&linked);
+        std::fs::create_dir(&linked).unwrap();
+        assert_eq!(forget_device(helper, &linked), Unlink::MarkerLeft);
+        assert!(linked.exists());
+    }
+    #[test]
+    fn rejected_key_says_it_was_erased() {
+        let text = seed_error("Clé TOTP invalide");
+        assert_eq!(text, "Clé TOTP invalide · la clé saisie a été effacée");
     }
     #[test]
     fn only_ascii_digits_are_typable() {
