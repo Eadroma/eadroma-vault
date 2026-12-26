@@ -34,8 +34,9 @@ fn idle_limits() -> (Duration, Duration) {
     }
     (IDLE_VISIBLE, IDLE_HIDDEN)
 }
-/// Time since boot, suspend included (`CLOCK_BOOTTIME`): unlike `Instant`, which stops
-/// during suspend, a laptop woken up after the limit finds the vault closed.
+/// Time since boot, suspend included (`CLOCK_BOOTTIME`): a laptop woken up after the limit
+/// finds the vault closed. Never use `CLOCK_MONOTONIC` (nor `Instant`, which reads it) for the
+/// idle lock: it stops during suspend, so hours of sleep would not count as idle time.
 fn now_boottime() -> Option<Duration> {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -55,6 +56,22 @@ fn now_boottime() -> Option<Duration> {
 fn expired(last: Duration, now: Duration, visible: bool, limits: (Duration, Duration)) -> bool {
     let (shown, hidden) = limits;
     now.saturating_sub(last) >= if visible { shown } else { hidden }
+}
+/// What an action (key, click, motion, showing or hiding the panel) does.
+#[derive(Debug, PartialEq)]
+enum Touch {
+    /// Within the limit: the idle clock restarts.
+    Reset,
+    /// Already past the limit (an action right after waking up, before the next check):
+    /// the session is closed instead of being revived.
+    Quit,
+}
+fn on_action(last: Duration, now: Duration, visible: bool, limits: (Duration, Duration)) -> Touch {
+    if expired(last, now, visible, limits) {
+        Touch::Quit
+    } else {
+        Touch::Reset
+    }
 }
 /// `omarchy-shell lock isLocked` output: only an exact `true` means locked. An error, a
 /// timeout or any other output keeps the vault open; the idle lock is the safety net.
@@ -788,23 +805,37 @@ fn start(app: &gtk::Application) {
     confirm_enter.connect_activate(move |_| submit.emit_clicked());
     // Last action: key, click, pointer motion over the panel, or showing and hiding it.
     // Boot times; an unreadable clock keeps the previous value and the check below quits.
-    let last = Rc::new(Cell::new(now_boottime().unwrap_or_default()));
-    let touch = |l: &Cell<Duration>| {
-        if let Some(t) = now_boottime() {
-            l.set(t)
-        }
+    // Last action (boot time) and whether the panel has been shown since.
+    let idle = Rc::new(Cell::new((
+        now_boottime().unwrap_or_default(),
+        win.is_visible(),
+    )));
+    let limits = idle_limits();
+    let touch: Rc<dyn Fn()> = {
+        let (idle, a, w) = (idle.clone(), app.downgrade(), win.downgrade());
+        Rc::new(move || {
+            let (Some(app), Some(win)) = (a.upgrade(), w.upgrade()) else {
+                return;
+            };
+            let (last, shown) = idle.get();
+            match now_boottime().map(|now| (now, on_action(last, now, shown, limits))) {
+                Some((now, Touch::Reset)) => idle.set((now, win.is_visible())),
+                // Expired, or no clock (fails closed): same exit as Verrouiller.
+                _ => app.quit(),
+            }
+        })
     };
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let l = last.clone();
+    let t = touch.clone();
     keys.connect_key_pressed(move |_, _, _, _| {
-        touch(&l);
+        t();
         glib::Propagation::Proceed
     });
     // A modifier alone (Shift, Ctrl…) only changes the modifier state.
-    let l = last.clone();
+    let t = touch.clone();
     keys.connect_modifiers(move |_, _| {
-        touch(&l);
+        t();
         glib::Propagation::Proceed
     });
     win.add_controller(keys);
@@ -822,27 +853,27 @@ fn start(app: &gtk::Application) {
     let click = gtk::GestureClick::new();
     click.set_button(0);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let l = last.clone();
-    click.connect_pressed(move |_, _, _, _| touch(&l));
+    let t = touch.clone();
+    click.connect_pressed(move |_, _, _, _| t());
     win.add_controller(click);
     // The layer-shell window covers the screen: only motion over the panel counts.
     let motion = gtk::EventControllerMotion::new();
-    let l = last.clone();
-    motion.connect_motion(move |_, _, _| touch(&l));
+    let t = touch.clone();
+    motion.connect_motion(move |_, _, _| t());
     main.add_controller(motion);
-    let l = last.clone();
-    win.connect_visible_notify(move |_| touch(&l));
+    // Showing the panel again (relaunch, `present()`) is an action too.
+    win.connect_visible_notify(move |_| touch());
     // A single check for the whole process; quitting goes through `a.quit()` like Verrouiller.
     let a = app.downgrade();
     let w = win.downgrade();
-    let limits = idle_limits();
     glib::timeout_add_seconds_local(IDLE_CHECK_SECS, move || {
-        let (Some(app), Some(win)) = (a.upgrade(), w.upgrade()) else {
+        let (Some(app), Some(_)) = (a.upgrade(), w.upgrade()) else {
             return glib::ControlFlow::Break;
         };
+        // `shown` follows the panel: every show or hide goes through `touch`.
         // Fails closed: without a clock, the session cannot be timed and quits.
-        let done =
-            now_boottime().is_none_or(|now| expired(last.get(), now, win.is_visible(), limits));
+        let (last, shown) = idle.get();
+        let done = now_boottime().is_none_or(|now| expired(last, now, shown, limits));
         if done {
             app.quit();
             return glib::ControlFlow::Break;
@@ -873,7 +904,8 @@ fn main() {
             glib::spawn_future_local(async move {
                 let is_locked = gio::spawn_blocking(|| {
                     Command::new("/usr/bin/timeout")
-                        .args(["2", "/usr/bin/omarchy-shell", "lock", "isLocked"])
+                        // -k 1: SIGKILL a probe that ignores SIGTERM, so `running` is released.
+                        .args(["-k", "1", "2", "/usr/bin/omarchy-shell", "lock", "isLocked"])
                         .stdin(Stdio::null())
                         .stderr(Stdio::null())
                         .output()
@@ -957,6 +989,19 @@ mod tests {
         assert!(expired(before, woken, true, limits));
         assert!(expired(before, woken, false, limits));
         assert!(!expired(before, now_boottime().unwrap(), true, limits));
+    }
+    #[test]
+    fn an_action_after_the_limit_quits() {
+        let limits = (IDLE_VISIBLE, IDLE_HIDDEN);
+        let t = Duration::from_secs(1_000);
+        let at = |m: u64, s: u64| t + Duration::from_secs(m * 60 + s);
+        // Before the limit: the clock restarts.
+        assert_eq!(on_action(t, at(4, 59), true, limits), Touch::Reset);
+        assert_eq!(on_action(t, at(1, 59), false, limits), Touch::Reset);
+        // After it, e.g. a key or a relaunch right after waking up: closed, not revived.
+        assert_eq!(on_action(t, at(5, 0), true, limits), Touch::Quit);
+        assert_eq!(on_action(t, at(2, 0), false, limits), Touch::Quit);
+        assert_eq!(on_action(t, at(8 * 60, 0), false, limits), Touch::Quit);
     }
     #[test]
     fn only_an_exact_true_is_locked() {
