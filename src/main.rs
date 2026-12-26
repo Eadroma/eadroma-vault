@@ -10,7 +10,7 @@ use std::{
     rc::Rc,
     time::Duration,
 };
-use vault::{Vault, otp};
+use vault::{Vault, otp, seed_uri};
 use zeroize::Zeroizing;
 type Session = Rc<RefCell<(Vault, Zeroizing<String>)>>;
 fn clear(panel: &gtk::Box) {
@@ -144,10 +144,17 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
             msg.set_text("Nom requis");
             return;
         }
-        if !seed.text().is_empty() && otp(seed.text().as_str()).is_none() {
-            msg.set_text("Clé TOTP invalide");
-            return;
-        }
+        let uri = if seed.text().is_empty() {
+            None
+        } else {
+            match seed_uri(seed.text().as_str()) {
+                Ok(uri) => Some(uri),
+                Err(e) => {
+                    msg.set_text(e);
+                    return;
+                }
+            }
+        };
         let mut s = ses.borrow_mut();
         let (v, pw) = &mut *s;
         let key = id.unwrap_or_else(|| v.db.root_mut().add_entry().id());
@@ -160,16 +167,7 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
             if !pass.text().is_empty() {
                 e.set_protected("Password", pass.text().as_str());
             }
-            if !seed.text().is_empty() {
-                let raw = seed.text();
-                let uri = if raw.starts_with("otpauth://") {
-                    raw.to_string()
-                } else {
-                    format!(
-                        "otpauth://totp/Vault?secret={}",
-                        raw.replace(' ', "").to_ascii_uppercase()
-                    )
-                };
+            if let Some(uri) = uri {
                 e.set_protected("otp", uri);
             }
         }
