@@ -74,7 +74,11 @@ fn normalize_uri(rest: &str) -> Result<String, &'static str> {
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let value = percent_decode(v);
-        if k == "secret" {
+        if k.eq_ignore_ascii_case("secret") {
+            // Two secrets are ambiguous: totp-rs would silently keep the last one.
+            if secret {
+                return Err(INVALID);
+            }
             params.push(format!("secret={}", clean_secret(&value)?));
             secret = true;
         } else if (k.eq_ignore_ascii_case("encoder") || k.eq_ignore_ascii_case("algorithm"))
@@ -90,12 +94,14 @@ fn normalize_uri(rest: &str) -> Result<String, &'static str> {
     }
     Ok(format!("otpauth://totp/{label}?{}", params.join("&")))
 }
-/// Drops spaces, dashes and trailing `=`, then uppercases. The result must be Base32.
+/// Drops blanks (Unicode spaces such as U+00A0 and U+202F, zero-width U+200B and U+FEFF),
+/// dashes and trailing `=`, then uppercases. The result must be Base32.
 fn clean_secret(raw: &[u8]) -> Result<String, &'static str> {
-    let mut s: String = raw
-        .iter()
-        .filter(|b| !b.is_ascii_whitespace() && **b != b'-')
-        .map(|b| char::from(b.to_ascii_uppercase()))
+    let text = std::str::from_utf8(raw).map_err(|_| INVALID)?;
+    let mut s: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{200B}' | '\u{FEFF}'))
+        .map(|c| c.to_ascii_uppercase())
         .collect();
     while s.ends_with('=') {
         s.pop();
@@ -262,6 +268,35 @@ mod tests {
         }
     }
     #[test]
+    fn unicode_blanks_are_removed() {
+        let plain = format!("otpauth://totp/Vault?secret={RFC}");
+        for raw in [
+            "GEZD\u{00A0}GNBV\u{00A0}GY3T\u{00A0}QOJQ\u{00A0}GEZD\u{00A0}GNBV\u{00A0}GY3T\u{00A0}QOJQ",
+            "GEZD\u{202F}GNBV\u{202F}GY3T\u{202F}QOJQ\u{202F}GEZD\u{202F}GNBV\u{202F}GY3T\u{202F}QOJQ",
+            "\u{FEFF}GEZD\u{200B}GNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        ] {
+            assert_eq!(seed_uri(raw).unwrap(), plain);
+            assert_eq!(code(raw), "287082");
+        }
+        let uri = "otpauth://totp/Test?secret=GEZD%C2%A0GNBV%E2%80%AFGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert_eq!(code(uri), "287082");
+    }
+    #[test]
+    fn secret_parameter_name_ignores_case_and_must_be_unique() {
+        let raw = format!("otpauth://totp/Test?SECRET={RFC}");
+        assert_eq!(
+            seed_uri(&raw).unwrap(),
+            format!("otpauth://totp/Test?secret={RFC}")
+        );
+        assert_eq!(code(&raw), "287082");
+        for raw in [
+            format!("otpauth://totp/Test?secret={RFC}&secret={RFC}"),
+            format!("otpauth://totp/Test?secret={RFC}&Secret={RFC}"),
+        ] {
+            assert_eq!(seed_uri(&raw), Err(INVALID));
+        }
+    }
+    #[test]
     fn issuer_mismatch_keeps_the_parameter() {
         let raw = format!("otpauth://totp/Ancien:alice?secret={RFC}&issuer=Nouveau");
         assert_eq!(otp(&raw).unwrap().issuer(), Some("Nouveau"));
@@ -280,6 +315,10 @@ mod tests {
             seed_uri(&format!("otpauth://steam/alice?secret={RFC}")),
             Err(STEAM)
         );
+        for encoder in ["ENCODER=STEAM", "encoder=%73team"] {
+            let raw = format!("otpauth://totp/alice?secret={RFC}&{encoder}");
+            assert_eq!(seed_uri(&raw), Err(STEAM));
+        }
         for raw in [
             "",
             "   ",
