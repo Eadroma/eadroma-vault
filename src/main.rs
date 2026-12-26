@@ -1,8 +1,15 @@
 mod device;
 mod vault;
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    rc::Rc,
+    time::Duration,
+};
 use vault::{Vault, otp};
 use zeroize::Zeroizing;
 type Session = Rc<RefCell<(Vault, Zeroizing<String>)>>;
@@ -47,6 +54,35 @@ fn copy(text: &str) -> bool {
         }
     });
     true
+}
+const WTYPE: &str = "/usr/bin/wtype";
+/// Types `text` into the focused window through `wtype -`; the value only goes through stdin.
+fn type_text(text: &str) -> bool {
+    type_with(WTYPE, text)
+}
+fn type_with(bin: &str, text: &str) -> bool {
+    let Ok(mut child) = Command::new(bin)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    // Dropping stdin closes it, so `wtype -` stops reading before `wait`.
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    child.wait().is_ok_and(|status| status.success()) && written
+}
+fn copy_message(copied: bool) -> &'static str {
+    if copied {
+        "Copié · disponible pendant 15 s maximum"
+    } else {
+        "Copie impossible"
+    }
 }
 fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     clear(panel);
@@ -151,7 +187,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
     panel.append(&sc);
-    let msg = label("Un clic pour copier · effacement après 15 s");
+    let msg = label("Un clic pour saisir · sinon copie effacée après 15 s");
     panel.append(&msg);
     let state = s.borrow();
     let db = &state.0.db;
@@ -185,25 +221,40 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let message = msg.clone();
         let key = e.id();
         let b = button("", move || {
-            let st = session.borrow();
-            let Some(ent) = st.0.db.entry(key) else {
-                return;
-            };
-            let value = if two {
-                ent.get_raw_otp_value()
-                    .and_then(otp)
-                    .map(|t| t.generate_current().to_string())
-            } else {
-                ent.get_password().map(str::to_string)
+            let value = {
+                let st = session.borrow();
+                let Some(ent) = st.0.db.entry(key) else {
+                    return;
+                };
+                if two {
+                    ent.get_raw_otp_value()
+                        .and_then(otp)
+                        .map(|t| t.generate_current().to_string())
+                } else {
+                    ent.get_password().map(str::to_string)
+                }
             };
             let Some(v) = value.filter(|v| !v.is_empty()).map(Zeroizing::new) else {
                 message.set_text("Secret absent ou format non pris en charge");
                 return;
             };
-            message.set_text(if copy(&v) {
-                "Copié · disponible pendant 15 s maximum"
-            } else {
-                "Copie impossible"
+            let window = message.root().and_downcast::<gtk::Window>();
+            let Some(window) = window.filter(|_| Path::new(WTYPE).is_file()) else {
+                message.set_text(copy_message(copy(&v)));
+                return;
+            };
+            // Hiding the panel gives keyboard focus back to the previous window before typing.
+            window.hide();
+            let message = message.clone();
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                glib::spawn_future_local(async move {
+                    let typed = gio::spawn_blocking(move || (type_text(&v), v)).await;
+                    message.set_text(match typed {
+                        Ok((true, _)) => "Saisi dans la fenêtre précédente",
+                        Ok((false, v)) if copy(&v) => "Saisie impossible · copié pour 15 s maximum",
+                        _ => "Saisie et copie impossibles",
+                    });
+                });
             });
         });
         let text = label(&title);
@@ -448,4 +499,16 @@ fn main() {
     lock.connect_activate(move |_, _| a.quit());
     app.add_action(&lock);
     app.run();
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn type_text_fails_without_binary() {
+        assert!(!type_with("/nonexistent/eadroma-vault/wtype", "287082"));
+    }
+    #[test]
+    fn type_text_closes_stdin() {
+        assert!(type_with("/usr/bin/cat", "287082"));
+    }
 }
