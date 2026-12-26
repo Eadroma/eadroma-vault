@@ -26,7 +26,8 @@ Le script installe un binaire et une entrée de menu dans votre dossier personne
 | Action | Résultat |
 | --- | --- |
 | Codes 2FA | Filtre les comptes dotés du champ `otp` |
-| Clic sur un compte | Masque le panneau et saisit le code actuel ou le mot de passe, selon l’onglet, dans la fenêtre précédente avec `wtype`. Sans `/usr/bin/wtype` ou en cas d’échec, copie la valeur |
+| Clic sur un code 2FA | Masque le panneau et saisit le code actuel dans la fenêtre précédente avec `wtype`. Sans `/usr/bin/wtype` ou en cas d’échec, copie le code. Si `wtype` ne répond pas en 3 s, il est arrêté et rien n’est copié |
+| Clic sur un mot de passe | Copie le mot de passe, sans saisie : après le masquage, le focus pourrait aller à une autre fenêtre |
 | ＋ ou ✎ | Crée ou modifie une entrée. Accepte une clé Base32 ou une URI `otpauth://totp/` |
 | Clic extérieur, Masquer ou Échap | Conserve la session en mémoire. Relancez le programme pour rouvrir le panneau |
 | Verrouiller | Termine le processus et sa session |

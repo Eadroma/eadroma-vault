@@ -56,11 +56,19 @@ fn copy(text: &str) -> bool {
     true
 }
 const WTYPE: &str = "/usr/bin/wtype";
-/// Types `text` into the focused window through `wtype -`; the value only goes through stdin.
-fn type_text(text: &str) -> bool {
-    type_with(WTYPE, text)
+const WTYPE_LIMIT: Duration = Duration::from_secs(3);
+#[derive(Debug, PartialEq)]
+enum Typed {
+    Done,
+    Failed,
+    /// Killed after the time limit: part of the value may have been typed.
+    Blocked,
 }
-fn type_with(bin: &str, text: &str) -> bool {
+/// Types `text` into the focused window through `wtype -`; the value only goes through stdin.
+fn type_text(text: &str) -> Typed {
+    type_with(WTYPE, text, WTYPE_LIMIT)
+}
+fn type_with(bin: &str, text: &str, limit: Duration) -> Typed {
     let Ok(mut child) = Command::new(bin)
         .arg("-")
         .stdin(Stdio::piped())
@@ -68,14 +76,26 @@ fn type_with(bin: &str, text: &str) -> bool {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return Typed::Failed;
     };
     // Dropping stdin closes it, so `wtype -` stops reading before `wait`.
     let written = child
         .stdin
         .take()
         .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-    child.wait().is_ok_and(|status| status.success()) && written
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() && written => return Typed::Done,
+            Ok(Some(_)) => return Typed::Failed,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Typed::Blocked;
+            }
+        }
+    }
 }
 fn copy_message(copied: bool) -> &'static str {
     if copied {
@@ -187,7 +207,11 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
     panel.append(&sc);
-    let msg = label("Un clic pour saisir · sinon copie effacée après 15 s");
+    let msg = label(if two {
+        "Un clic pour saisir le code · sinon copie effacée après 15 s"
+    } else {
+        "Un clic pour copier · effacement après 15 s"
+    });
     panel.append(&msg);
     let state = s.borrow();
     let db = &state.0.db;
@@ -238,8 +262,10 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 message.set_text("Secret absent ou format non pris en charge");
                 return;
             };
+            // Only 2FA codes are typed: after hiding, focus may land on any window,
+            // where a password would show in clear text.
             let window = message.root().and_downcast::<gtk::Window>();
-            let Some(window) = window.filter(|_| Path::new(WTYPE).is_file()) else {
+            let Some(window) = window.filter(|_| two && Path::new(WTYPE).is_file()) else {
                 message.set_text(copy_message(copy(&v)));
                 return;
             };
@@ -247,12 +273,21 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
             window.hide();
             let message = message.clone();
             glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                // Shown again meanwhile: wtype would type into the panel itself.
+                if window.is_visible() {
+                    message.set_text(copy_message(copy(&v)));
+                    return;
+                }
                 glib::spawn_future_local(async move {
                     let typed = gio::spawn_blocking(move || (type_text(&v), v)).await;
                     message.set_text(match typed {
-                        Ok((true, _)) => "Saisi dans la fenêtre précédente",
-                        Ok((false, v)) if copy(&v) => "Saisie impossible · copié pour 15 s maximum",
-                        _ => "Saisie et copie impossibles",
+                        Ok((Typed::Done, _)) => "Saisi dans la fenêtre précédente",
+                        Ok((Typed::Failed, v)) if copy(&v) => {
+                            "Saisie impossible · copié pour 15 s maximum"
+                        }
+                        Ok((Typed::Failed, _)) => "Saisie et copie impossibles",
+                        // A blocked wtype may have typed part of the code: no copy.
+                        Ok((Typed::Blocked, _)) | Err(_) => "Saisie impossible",
                     });
                 });
             });
@@ -505,10 +540,33 @@ mod tests {
     use super::*;
     #[test]
     fn type_text_fails_without_binary() {
-        assert!(!type_with("/nonexistent/eadroma-vault/wtype", "287082"));
+        assert_eq!(
+            type_with("/nonexistent/eadroma-vault/wtype", "287082", WTYPE_LIMIT),
+            Typed::Failed
+        );
     }
     #[test]
     fn type_text_closes_stdin() {
-        assert!(type_with("/usr/bin/cat", "287082"));
+        assert_eq!(
+            type_with("/usr/bin/cat", "287082", WTYPE_LIMIT),
+            Typed::Done
+        );
+    }
+    #[test]
+    fn type_text_fails_on_exit_status() {
+        // `sh -` reads the whole input, then exits 3: only the status reports the failure.
+        assert_eq!(type_with("/bin/sh", "exit 3", WTYPE_LIMIT), Typed::Failed);
+    }
+    #[test]
+    fn type_text_kills_blocked_binary() {
+        // `sh -` runs its stdin once closed: a stand-in for a wtype that never returns.
+        let start = std::time::Instant::now();
+        let limit = Duration::from_millis(300);
+        assert_eq!(
+            type_with("/bin/sh", "exec /usr/bin/sleep 30", limit),
+            Typed::Blocked
+        );
+        let elapsed = start.elapsed();
+        assert!(elapsed >= limit && elapsed < Duration::from_secs(5));
     }
 }
