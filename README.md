@@ -28,10 +28,11 @@ Le script installe un binaire et une entrée de menu dans votre dossier personne
 | Codes 2FA | Filtre les comptes dotés d’une 2FA : champ `otp`, champs KeePass 2 `TimeOtp-*` (secret Base32, UTF-8, Hex ou Base64, longueur, période, HMAC-SHA-1, -256 ou -512) ou ancien format KeePassXC `TOTP Seed` et `TOTP Settings` |
 | Clic sur un code 2FA | Masque le panneau et tape le code actuel avec `wtype` dans la fenêtre qui reprend le focus. Vérifiez qu’il s’agit du bon champ. Sans `/usr/bin/wtype`, en cas d’échec ou pour un code qui n’est pas fait uniquement de chiffres, copie le code. Si `wtype` ne répond pas en 3 s, il est arrêté et rien n’est copié |
 | Clic sur un mot de passe | Copie le mot de passe, sans saisie : après le masquage, le focus pourrait aller à une autre fenêtre |
-| ＋ ou ✎ | Crée ou modifie une entrée. Accepte une clé Base32 ou une URI `otpauth://totp/` |
+| ＋ ou ✎ | Crée ou modifie une entrée. Accepte une clé Base32 ou une URI `otpauth://totp/`. Les champs mot de passe et clé 2FA sont vidés après « Enregistrer », que l’enregistrement réussisse ou non, et après « Annuler » |
 | Clic extérieur, Masquer ou Échap | Conserve la session en mémoire. Relancez le programme pour rouvrir le panneau |
 | Verrouiller | Termine le processus et sa session, comme le verrouillage automatique et le verrouillage d’Omarchy |
-| Verrouillage automatique | Termine le processus après 5 minutes sans action sur le panneau visible, ou 2 minutes après le masquage. Une touche, un clic ou un mouvement de souris sur le panneau remet le délai à zéro |
+| Verrouillage automatique | Termine le processus après 5 minutes sans action sur le panneau visible, ou 2 minutes après le masquage. Une touche, un clic ou un mouvement de souris sur le panneau remet le délai à zéro. Le temps de veille compte : au réveil, si le délai est dépassé, le premier appui sur le raccourci ferme la session expirée, et il faut appuyer une seconde fois pour afficher l’écran de déverrouillage |
+| Dissocier ce PC | Visible quand ce PC est associé à l’empreinte. Demande l’authentification Polkit, efface la copie scellée, puis retire l’association. Si l’authentification est annulée ou échoue, le PC reste associé |
 
 Une copie porte l’indication de confidentialité KDE. Le panneau libère son presse-papiers après 15 secondes si la sélection n’a pas changé. Une autre application peut lire ou conserver le contenu pendant ce délai.
 
@@ -55,9 +56,11 @@ Sur un PC Linux avec systemd, TPM 2.0, Polkit et un lecteur configuré dans PAM,
 sudo bash biometric.sh
 ```
 
+**L’empreinte ne remplace pas le mot de passe maître et ne le protège pas davantage.** Elle libère une copie du mot de passe scellée par le TPM de ce PC. Toute personne qui passe l’authentification Polkit sur ce PC (empreinte, ou mot de passe du compte si le système l’accepte) ouvre donc le coffre. Ce choix privilégie le confort d’un déverrouillage rapide sur un poste personnel : la copie ne sert que sur ce PC, avec cette politique Secure Boot, et le mot de passe maître reste nécessaire partout ailleurs et après une dissociation. N’associez pas un PC partagé ou dont le compte est faiblement protégé.
+
 Cochez **Associer ce PC** et ouvrez le coffre avec le mot de passe maître une fois. Le composant privilégié protège une copie du mot de passe avec `systemd-creds`, une clé système et le TPM lié au PCR 7. Le fichier chiffré se trouve sous `/var/lib/eadroma-vault`. Polkit demande une authentification locale pour le restituer. Le système peut aussi accepter le mot de passe du compte. Ne validez jamais une demande inattendue. Un changement de TPM ou de politique Secure Boot peut imposer une nouvelle association.
 
-Pour révoquer l’association, fermez le coffre puis lancez cette commande.
+Pour révoquer l’association, utilisez **Dissocier ce PC** dans le panneau ouvert. Le fichier `device-linked` n’est retiré que si l’effacement réussit. Sans le panneau, fermez le coffre puis lancez ces commandes.
 
 ```bash
 pkexec /usr/local/libexec/eadroma-unseal forget
@@ -65,6 +68,10 @@ rm -f ~/.local/share/eadroma-vault/device-linked
 ```
 
 **Masquer laisse le coffre déchiffré en mémoire, environ 2 minutes.** Sur Omarchy, lancez avec `EADROMA_OMARCHY=1` pour terminer aussi le processus dès que `omarchy-shell lock isLocked` répond exactement `true`. Une erreur, un délai dépassé ou une autre réponse ne ferment pas le coffre : le verrouillage automatique prend alors le relais. Ailleurs, verrouillez manuellement avant de quitter le poste. Le mot de passe maître reste indispensable pour récupérer le coffre.
+
+### Mémoire et swap
+
+Le programme garde le mot de passe maître dans une mémoire effacée à la libération (`Zeroizing`) et interdit les vidages mémoire du processus (`PR_SET_DUMPABLE`). Il ne verrouille pas sa mémoire en RAM (`mlockall`) : une partie peut donc passer dans le swap. Utilisez un swap chiffré ou zram. Les champs de saisie GTK gardent aussi leur texte dans des tampons qui ne sont pas effacés : vider les champs réduit la durée d’exposition, sans garantir l’effacement.
 
 ## Compiler et tester
 
