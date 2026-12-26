@@ -3,14 +3,14 @@ mod vault;
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use vault::{Vault, entry_otp, seed_uri};
+use vault::{Vault, code_at, entry_otp, remaining, remove_otp, seed_uri};
 use zeroize::Zeroizing;
 type Session = Rc<RefCell<(Vault, Zeroizing<String>)>>;
 fn clear(panel: &gtk::Box) {
@@ -109,6 +109,81 @@ fn copy_message(copied: bool) -> &'static str {
         "Copie impossible"
     }
 }
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+const SKIPPED_SHOWN: usize = 5;
+const SKIPPED_TITLE_CHARS: usize = 40;
+/// One-line summary of the imported entries whose 2FA was skipped.
+fn skipped_head(count: usize) -> String {
+    if count == 1 {
+        "1 entrée 2FA ignorée : format non pris en charge".to_owned()
+    } else {
+        format!("{count} entrées 2FA ignorées : format non pris en charge")
+    }
+}
+/// Their titles, shown on demand: never the secret, cut so a long list or title cannot push
+/// the panel off screen.
+fn skipped_details(skipped: &[String]) -> String {
+    let mut lines = vec![];
+    for title in skipped.iter().take(SKIPPED_SHOWN) {
+        let one_line: String = title
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let mut short: String = one_line.chars().take(SKIPPED_TITLE_CHARS).collect();
+        if one_line.chars().count() > SKIPPED_TITLE_CHARS {
+            short.push('…');
+        }
+        lines.push(short);
+    }
+    match skipped.len().saturating_sub(SKIPPED_SHOWN) {
+        0 => {}
+        1 => lines.push("et 1 autre".to_owned()),
+        n => lines.push(format!("et {n} autres")),
+    }
+    lines.join("\n")
+}
+/// The import notice: one line, « Voir » unfolds the titles, « Fermer » removes it.
+fn skipped_notice(skipped: &[String]) -> gtk::Box {
+    let notice = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let head = label(&skipped_head(skipped.len()));
+    head.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    let details = label(&skipped_details(skipped));
+    details.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    details.set_visible(false);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let shown = details.clone();
+    let see = gtk::Button::with_label("Voir");
+    see.connect_clicked(move |b| {
+        let open = !shown.is_visible();
+        shown.set_visible(open);
+        b.set_label(if open { "Replier" } else { "Voir" });
+    });
+    actions.append(&see);
+    let n = notice.clone();
+    actions.append(&button("Fermer", move || {
+        if let Some(parent) = n.parent().and_downcast::<gtk::Box>() {
+            parent.remove(&n)
+        }
+    }));
+    notice.append(&head);
+    notice.append(&actions);
+    notice.append(&details);
+    notice
+}
+const EDITOR_HINT: &str = "Les champs secrets vides restent inchangés.";
+/// No confirmation is taken in the second after the last activation (double click, held Enter).
+const CONFIRM_DELAY: Duration = Duration::from_secs(1);
+/// The confirmation expires 5 s after the first click.
+const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
+/// Whether an activation at `now` confirms the removal armed at `at`, the previous activation
+/// being at `last`.
+fn confirm_ok(at: Instant, last: Instant, now: Instant) -> bool {
+    now.duration_since(last) >= CONFIRM_DELAY && now.duration_since(at) <= CONFIRM_WINDOW
+}
 fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     clear(panel);
     let name = gtk::Entry::builder()
@@ -124,19 +199,22 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     let seed = gtk::PasswordEntry::builder()
         .placeholder_text("Clé 2FA ou URI otpauth · facultatif")
         .build();
+    let mut has_otp = false;
     let id = index.and_then(|i| {
         let s = session.borrow();
         let e = s.0.db.iter_all_entries().nth(i)?;
         name.set_text(e.get_title().unwrap_or(""));
         user.set_text(e.get_username().unwrap_or(""));
+        has_otp = entry_otp(&e).is_some();
         Some(e.id())
     });
     panel.append(&name);
     panel.append(&user);
     panel.append(&pass);
     panel.append(&seed);
-    let msg = label("Les champs secrets vides restent inchangés.");
+    let msg = label(EDITOR_HINT);
     panel.append(&msg);
+    let notice = msg.clone();
     let p = panel.clone();
     let ses = session.clone();
     panel.append(&button("Enregistrer", move || {
@@ -182,7 +260,117 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
         list(&p, ses.clone(), true)
     }));
     let p = panel.clone();
-    panel.append(&button("Annuler", move || list(&p, session.clone(), true)));
+    let ses = session.clone();
+    panel.append(&button("Annuler", move || list(&p, ses.clone(), true)));
+    if let Some(key) = id.filter(|_| has_otp) {
+        let p = panel.clone();
+        let remove = gtk::Button::with_label("Retirer la 2FA");
+        remove.add_css_class("danger");
+        // Kept apart from the other buttons: it deletes the 2FA secret.
+        remove.set_margin_top(18);
+        // (armed at, last activation): set by the first click, which only asks for confirmation.
+        let armed = Rc::new(Cell::new(None::<(Instant, Instant)>));
+        remove.connect_clicked(move |b| {
+            let now = Instant::now();
+            match armed.get() {
+                Some((at, last)) if confirm_ok(at, last, now) => {}
+                // Too soon (double click, held Enter): ignored, and the quiet second restarts.
+                Some((at, last)) if now.duration_since(last) < CONFIRM_DELAY => {
+                    armed.set(Some((at, now)));
+                    return;
+                }
+                _ => {
+                    armed.set(Some((now, now)));
+                    b.set_label("Confirmer le retrait");
+                    notice.set_text("La clé 2FA sera effacée du coffre, historique compris.");
+                    // Not confirmed in time: back to the first step, without blocking GTK.
+                    let (button, state, text) = (b.downgrade(), armed.clone(), notice.downgrade());
+                    glib::timeout_add_local_once(CONFIRM_WINDOW, move || {
+                        if state.get().is_some_and(|(at, _)| at == now) {
+                            state.set(None);
+                            if let Some(b) = button.upgrade() {
+                                b.set_label("Retirer la 2FA")
+                            }
+                            if let Some(t) = text.upgrade() {
+                                t.set_text(EDITOR_HINT)
+                            }
+                        }
+                    });
+                    return;
+                }
+            }
+            armed.set(None);
+            let mut s = session.borrow_mut();
+            let (v, pw) = &mut *s;
+            let Some(mut e) = v.db.entry_mut(key) else {
+                return;
+            };
+            remove_otp(&mut e);
+            if v.save(pw).is_err() {
+                clear(&p);
+                p.append(&label(
+                    "Écriture refusée. Ferme et rouvre le coffre pour recharger le fichier.",
+                ));
+                return;
+            }
+            drop(s);
+            list(&p, session.clone(), true)
+        });
+        panel.append(&remove);
+    }
+}
+/// Prefix of the click message when the next code was given.
+fn note(next: bool) -> &'static str {
+    if next { "Code suivant · " } else { "" }
+}
+/// Shows the seconds left on each row through one timer for the whole list. The timer only
+/// holds weak references and stops as soon as the list leaves the panel.
+fn countdown(list: &gtk::ScrolledWindow, labels: Vec<(glib::WeakRef<gtk::Label>, u64)>) {
+    if labels.is_empty() {
+        return;
+    }
+    let tick = move || {
+        let t = now();
+        for (weak, step) in &labels {
+            let Some(l) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let left = remaining(t, *step);
+            l.set_text(&format!("{left} s"));
+            if left < 5 {
+                l.add_css_class("soon")
+            } else {
+                l.remove_css_class("soon")
+            }
+        }
+        glib::ControlFlow::Continue
+    };
+    tick();
+    let source = Rc::new(RefCell::new(None::<glib::SourceId>));
+    let weak = list.downgrade();
+    let owned = source.clone();
+    let id = glib::timeout_add_seconds_local(1, move || {
+        let Some(l) = weak.upgrade().filter(|l| l.parent().is_some()) else {
+            // Returning Break removes the source: forget its id so it is not removed twice.
+            owned.borrow_mut().take();
+            return glib::ControlFlow::Break;
+        };
+        // Hidden panel: nothing to draw, but the timer keeps running for when it comes back.
+        if !l.root().is_some_and(|w| w.is_visible()) || tick().is_continue() {
+            return glib::ControlFlow::Continue;
+        }
+        owned.borrow_mut().take();
+        glib::ControlFlow::Break
+    });
+    source.replace(Some(id));
+    // `clear(panel)` unparents the list: stop the timer right away rather than at the next tick.
+    list.connect_parent_notify(move |l| {
+        if l.parent().is_none()
+            && let Some(id) = source.borrow_mut().take()
+        {
+            id.remove()
+        }
+    });
 }
 fn list(panel: &gtk::Box, s: Session, two: bool) {
     clear(panel);
@@ -220,6 +408,9 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
     let db = &state.0.db;
     let bin = db.recycle_bin().map(|g| g.id());
     let mut items = vec![];
+    // Countdown labels and their period, refreshed by a single timer below.
+    let mut countdowns = vec![];
+    let mut later = vec![];
     for (i, e) in db.iter_all_entries().enumerate() {
         if let Some(b) = bin {
             let mut g = Some(e.parent().id());
@@ -235,9 +426,13 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 continue;
             }
         }
-        if two && entry_otp(&e).is_none() {
-            continue;
-        }
+        let mut unsupported_row = false;
+        let step = match entry_otp(&e) {
+            None if two => continue,
+            Some(Ok(t)) => Some(Ok(t.step())),
+            Some(Err(_)) => Some(Err(())),
+            None => None,
+        };
         let title = format!(
             "{}   {}",
             e.get_title().unwrap_or("Sans titre"),
@@ -248,6 +443,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let message = msg.clone();
         let key = e.id();
         let b = button("", move || {
+            let mut next = false;
             let value = {
                 let st = session.borrow();
                 let Some(ent) = st.0.db.entry(key) else {
@@ -255,7 +451,11 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 };
                 if two {
                     match entry_otp(&ent) {
-                        Some(Ok(t)) => Some(t.generate_current().to_string()),
+                        Some(Ok(t)) => {
+                            let (code, later) = code_at(&t, now());
+                            next = later;
+                            Some(code)
+                        }
                         Some(Err(e)) => {
                             message.set_text(e);
                             return;
@@ -275,7 +475,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
             let window = message.root().and_downcast::<gtk::Window>();
             let Some(window) = window.filter(|_| two && typable(&v) && Path::new(WTYPE).is_file())
             else {
-                message.set_text(copy_message(copy(&v)));
+                message.set_text(&format!("{}{}", note(next), copy_message(copy(&v))));
                 return;
             };
             // Hiding the panel gives keyboard focus back to the previous window before typing.
@@ -284,12 +484,12 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
             glib::timeout_add_local_once(Duration::from_millis(150), move || {
                 // Shown again meanwhile: wtype would type into the panel itself.
                 if window.is_visible() {
-                    message.set_text(copy_message(copy(&v)));
+                    message.set_text(&format!("{}{}", note(next), copy_message(copy(&v))));
                     return;
                 }
                 glib::spawn_future_local(async move {
                     let typed = gio::spawn_blocking(move || (type_text(&v), v)).await;
-                    message.set_text(match typed {
+                    let text = match typed {
                         Ok((Typed::Done, _)) => "Saisi dans la fenêtre précédente",
                         Ok((Typed::Failed, v)) if copy(&v) => {
                             "Saisie impossible · copié pour 15 s maximum"
@@ -297,7 +497,8 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                         Ok((Typed::Failed, _)) => "Saisie et copie impossibles",
                         // A blocked wtype may have typed part of the code: no copy.
                         Ok((Typed::Blocked, _)) | Err(_) => "Saisie impossible",
-                    });
+                    };
+                    message.set_text(&format!("{}{text}", note(next)));
                 });
             });
         });
@@ -305,18 +506,45 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         text.set_wrap(false);
         text.set_ellipsize(gtk::pango::EllipsizeMode::End);
         text.set_max_width_chars(28);
-        b.set_child(Some(&text));
+        text.set_hexpand(true);
+        let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        inner.append(&text);
+        match step {
+            Some(Ok(step)) if two => {
+                let count = gtk::Label::new(None);
+                count.add_css_class("countdown");
+                inner.append(&count);
+                countdowns.push((count.downgrade(), step));
+            }
+            Some(Err(())) if two => {
+                unsupported_row = true;
+                let unsupported = gtk::Label::new(Some("Format non pris en charge"));
+                unsupported.add_css_class("unsupported");
+                inner.append(&unsupported);
+            }
+            _ => {}
+        }
+        b.set_child(Some(&inner));
         b.set_hexpand(true);
         row.append(&b);
         let p = panel.clone();
         let ses = s.clone();
         row.append(&button("✎", move || editor(&p, ses.clone(), Some(i))));
-        rows.append(&row);
+        // Unreadable 2FA rows go after the valid codes, each group keeping its order.
+        if unsupported_row {
+            later.push(row.clone());
+        } else {
+            rows.append(&row);
+        }
         items.push((title.to_lowercase(), row));
+    }
+    for row in &later {
+        rows.append(row);
     }
     if items.is_empty() {
         msg.set_text("Aucune entrée · utilise ＋ pour en ajouter une")
     }
+    countdown(&sc, countdowns);
     filter.connect_search_changed(move |f| {
         let q = f.text().to_lowercase();
         for (t, r) in &items {
@@ -474,15 +702,7 @@ fn start(app: &gtk::Application) {
                     }
                     // Titles only, never the secret.
                     if !skipped.is_empty() {
-                        let head = if skipped.len() == 1 {
-                            "1 entrée 2FA ignorée : format non pris en charge".to_owned()
-                        } else {
-                            format!(
-                                "{} entrées 2FA ignorées : format non pris en charge",
-                                skipped.len()
-                            )
-                        };
-                        p.append(&label(&format!("{head}\n{}", skipped.join("\n"))));
+                        p.append(&skipped_notice(&skipped));
                     }
                 }
                 Err(e) => message.set_text(e),
@@ -560,6 +780,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn skipped_notice_is_bounded() {
+        assert_eq!(
+            skipped_head(1),
+            "1 entrée 2FA ignorée : format non pris en charge"
+        );
+        assert_eq!(
+            skipped_head(40),
+            "40 entrées 2FA ignorées : format non pris en charge"
+        );
+        assert_eq!(skipped_details(&["Compte fictif".into()]), "Compte fictif");
+        let many: Vec<String> = (1..=40).map(|i| format!("Compte {i}")).collect();
+        let text = skipped_details(&many);
+        assert_eq!(text.lines().count(), 5 + 1);
+        assert!(text.starts_with("Compte 1\n") && text.contains("\nCompte 5\n"));
+        assert!(!text.contains("Compte 6\n"));
+        assert!(text.ends_with("\net 35 autres"));
+        assert!(skipped_details(&many[..6]).ends_with("\net 1 autre"));
+        let long = format!("{}\nsuite", "é".repeat(100));
+        assert_eq!(skipped_details(&[long]), format!("{}…", "é".repeat(40)));
+    }
+    #[test]
+    fn removal_needs_a_late_enough_confirmation() {
+        let at = Instant::now();
+        let after = |ms| at + Duration::from_millis(ms);
+        // Less than 1 s: refused (double click).
+        assert!(!confirm_ok(at, at, after(0)));
+        assert!(!confirm_ok(at, at, after(999)));
+        // Between 1 and 5 s: accepted.
+        assert!(confirm_ok(at, at, after(1000)));
+        assert!(confirm_ok(at, at, after(3000)));
+        assert!(confirm_ok(at, at, after(5000)));
+        // More than 5 s: refused.
+        assert!(!confirm_ok(at, at, after(5001)));
+        // Held Enter: each repeat restarts the quiet second.
+        assert!(!confirm_ok(at, after(1500), after(2000)));
+        assert!(confirm_ok(at, after(1500), after(2500)));
+    }
     #[test]
     fn only_ascii_digits_are_typable() {
         assert!(typable("287082"));

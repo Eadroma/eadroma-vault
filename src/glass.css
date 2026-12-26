@@ -4,3 +4,8 @@ window {background:transparent;color:#ecf6ff;font:14px sans-serif;}
 button,entry,passwordentry,searchentry {color:#f4f6ff;background:rgba(163,198,255,.11);border-radius:10px;border:1px solid rgba(191,225,255,.13);padding:10px;box-shadow:none;}
 button:hover,button.on {background:rgba(38,220,255,.18);color:#97f6ff;border-color:#50cedf;}
 entry:focus-within,passwordentry:focus-within {border-color:#fa87ca;}
+.countdown {color:#81edff;font-feature-settings:"tnum";}
+.countdown.soon {color:#fa87ca;}
+.unsupported {color:rgba(236,246,255,.6);}
+button.danger {color:#ff7a8a;}
+button.danger:hover {color:#ff9aa6;border-color:#ff7a8a;background:rgba(255,122,138,.12);}
