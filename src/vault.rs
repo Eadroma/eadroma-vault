@@ -3,35 +3,149 @@ use keepass::{
     config::{DatabaseConfig, KdfConfig},
 };
 use std::{fs, io::Write, path::PathBuf};
-use totp_rs::Totp;
+use totp_rs::{Totp, TotpError};
 pub struct Vault {
     pub db: Database,
     pub path: PathBuf,
     old: Option<Vec<u8>>,
 }
+const INVALID: &str = "Clé TOTP invalide";
+const STEAM: &str = "Codes Steam non pris en charge";
+/// Normalizes a pasted 2FA key or `otpauth://totp/` URI into the URI stored in the vault.
+/// Error messages are shown as is and never contain the secret.
+pub fn seed_uri(raw: &str) -> Result<String, &'static str> {
+    parse(raw).map(|(uri, _)| uri)
+}
 pub fn otp(s: &str) -> Option<Totp> {
-    let uri = if s.starts_with("otpauth://totp/") {
-        s.to_owned()
-    } else {
-        let clean = s.replace(' ', "").to_ascii_uppercase();
-        if clean.is_empty()
-            || !clean
-                .bytes()
-                .all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(&c))
-        {
-            return None;
-        }
-        format!("otpauth://totp/Vault?secret={clean}")
+    parse(s).ok().map(|(_, t)| t)
+}
+fn parse(raw: &str) -> Result<(String, Totp), &'static str> {
+    let raw = raw.trim();
+    let uri = match raw.get(..10) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("otpauth://") => normalize_uri(&raw[10..])?,
+        _ => format!(
+            "otpauth://totp/Vault?secret={}",
+            clean_secret(raw.as_bytes())?
+        ),
     };
-    match Totp::from_url(&uri) {
-        Ok(t) if t.step() > 0 => Some(t),
-        // Some existing issuers provision 80-bit secrets.
-        Err(totp_rs::TotpError::SecretTooShort { bits: 80..=127 }) => {
-            let t = Totp::from_url_unchecked(&uri).ok()?;
-            (t.step() > 0 && (6..=8).contains(&t.digits())).then_some(t)
+    let (uri, t) = match build(&uri) {
+        Ok(t) => (uri, t),
+        // The label issuer contradicts the `issuer` parameter: keep the parameter.
+        Err(TotpError::IssuerMismatch { .. }) => {
+            let uri = drop_label_issuer(&uri).ok_or(INVALID)?;
+            let t = build(&uri).map_err(|_| INVALID)?;
+            (uri, t)
         }
-        _ => None,
+        Err(_) => return Err(INVALID),
+    };
+    if t.step() > 0 {
+        Ok((uri, t))
+    } else {
+        Err(INVALID)
     }
+}
+fn build(uri: &str) -> Result<Totp, TotpError> {
+    match Totp::from_url(uri) {
+        // Some existing issuers provision 80-bit secrets.
+        Err(TotpError::SecretTooShort { bits: 80..=127 }) => {
+            let t = Totp::from_url_unchecked(uri)?;
+            if (6..=8).contains(&t.digits()) {
+                Ok(t)
+            } else {
+                Err(TotpError::InvalidDigits { digits: t.digits() })
+            }
+        }
+        r => r,
+    }
+}
+/// `rest` follows `otpauth://`. Rebuilds the URI with a lowercase scheme and host and a clean secret.
+fn normalize_uri(rest: &str) -> Result<String, &'static str> {
+    let (host, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    if host.eq_ignore_ascii_case("steam") {
+        return Err(STEAM);
+    }
+    if !host.eq_ignore_ascii_case("totp") {
+        return Err(INVALID);
+    }
+    let (label, query) = tail.split_once('?').unwrap_or((tail, ""));
+    let label = label.strip_prefix('/').unwrap_or(label);
+    let mut params = vec![];
+    let mut secret = false;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = percent_decode(v);
+        if k.eq_ignore_ascii_case("secret") {
+            // Two secrets are ambiguous: totp-rs would silently keep the last one.
+            if secret {
+                return Err(INVALID);
+            }
+            params.push(format!("secret={}", clean_secret(&value)?));
+            secret = true;
+        } else if (k.eq_ignore_ascii_case("encoder") || k.eq_ignore_ascii_case("algorithm"))
+            && value.eq_ignore_ascii_case(b"steam")
+        {
+            return Err(STEAM);
+        } else {
+            params.push(pair.to_owned());
+        }
+    }
+    if !secret {
+        return Err(INVALID);
+    }
+    Ok(format!("otpauth://totp/{label}?{}", params.join("&")))
+}
+/// Drops blanks (Unicode spaces such as U+00A0 and U+202F, zero-width U+200B and U+FEFF),
+/// dashes and trailing `=`, then uppercases. The result must be Base32.
+fn clean_secret(raw: &[u8]) -> Result<String, &'static str> {
+    let text = std::str::from_utf8(raw).map_err(|_| INVALID)?;
+    let mut s: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{200B}' | '\u{FEFF}'))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    while s.ends_with('=') {
+        s.pop();
+    }
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(&c))
+    {
+        return Err(INVALID);
+    }
+    Ok(s)
+}
+/// Query value decoding: `%XX` and `+` for a space.
+fn percent_decode(v: &str) -> Vec<u8> {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| char::from(c).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).copied().and_then(hex),
+            b.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+            (b'+', ..) => out.push(b' '),
+            (c, ..) => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+/// Keeps only the account part of the label (after the first `:` or `%3A`, as totp-rs splits it).
+fn drop_label_issuer(uri: &str) -> Option<String> {
+    let (label, query) = uri.strip_prefix("otpauth://totp/")?.split_once('?')?;
+    let colon = label.find(':').map(|i| (i, 1));
+    let encoded = label.to_ascii_lowercase().find("%3a").map(|i| (i, 3));
+    let (i, len) = [colon, encoded].into_iter().flatten().min()?;
+    Some(format!("otpauth://totp/{}?{query}", &label[i + len..]))
 }
 fn key(p: &str) -> DatabaseKey {
     DatabaseKey::new().with_password(p)
@@ -127,6 +241,101 @@ mod tests {
             otp("otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8").unwrap();
         assert_eq!(t.generate(59).to_string(), "94287082");
         assert!(otp("otpauth://hotp/foo").is_none());
+    }
+    const RFC: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    fn code(raw: &str) -> String {
+        otp(raw).expect("clé acceptée").generate(59).to_string()
+    }
+    #[test]
+    fn seed_variants_give_the_same_code() {
+        let plain = format!("otpauth://totp/Vault?secret={RFC}");
+        for raw in [
+            RFC.to_ascii_lowercase(),
+            "GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ".into(),
+            " gezd-gnbv-gy3t-qojq-gezd-gnbv-gy3t-qojq\n".into(),
+            format!("{RFC}===="),
+        ] {
+            assert_eq!(seed_uri(&raw).unwrap(), plain);
+            assert_eq!(code(&raw), "287082");
+        }
+        for raw in [
+            "otpauth://totp/Test?secret=GEZD%20GNBV%20GY3T%20QOJQ%20gezd-gnbv-gy3t-qojq%3D%3D&issuer=Test",
+            "OTPAUTH://TOTP/Test?secret=gezdgnbvgy3tqojqgezdgnbvgy3tqojq====",
+        ] {
+            let uri = seed_uri(raw).unwrap();
+            assert!(uri.starts_with("otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"));
+            assert_eq!(code(raw), "287082");
+        }
+    }
+    #[test]
+    fn unicode_blanks_are_removed() {
+        let plain = format!("otpauth://totp/Vault?secret={RFC}");
+        for raw in [
+            "GEZD\u{00A0}GNBV\u{00A0}GY3T\u{00A0}QOJQ\u{00A0}GEZD\u{00A0}GNBV\u{00A0}GY3T\u{00A0}QOJQ",
+            "GEZD\u{202F}GNBV\u{202F}GY3T\u{202F}QOJQ\u{202F}GEZD\u{202F}GNBV\u{202F}GY3T\u{202F}QOJQ",
+            "\u{FEFF}GEZD\u{200B}GNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        ] {
+            assert_eq!(seed_uri(raw).unwrap(), plain);
+            assert_eq!(code(raw), "287082");
+        }
+        let uri = "otpauth://totp/Test?secret=GEZD%C2%A0GNBV%E2%80%AFGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert_eq!(code(uri), "287082");
+    }
+    #[test]
+    fn secret_parameter_name_ignores_case_and_must_be_unique() {
+        let raw = format!("otpauth://totp/Test?SECRET={RFC}");
+        assert_eq!(
+            seed_uri(&raw).unwrap(),
+            format!("otpauth://totp/Test?secret={RFC}")
+        );
+        assert_eq!(code(&raw), "287082");
+        for raw in [
+            format!("otpauth://totp/Test?secret={RFC}&secret={RFC}"),
+            format!("otpauth://totp/Test?secret={RFC}&Secret={RFC}"),
+        ] {
+            assert_eq!(seed_uri(&raw), Err(INVALID));
+        }
+    }
+    #[test]
+    fn issuer_mismatch_keeps_the_parameter() {
+        let raw = format!("otpauth://totp/Ancien:alice?secret={RFC}&issuer=Nouveau");
+        assert_eq!(otp(&raw).unwrap().issuer(), Some("Nouveau"));
+        assert_eq!(code(&raw), "287082");
+        let raw = format!("otpauth://totp/Ancien%3Aalice?secret={RFC}&issuer=Nouveau");
+        assert_eq!(
+            seed_uri(&raw).unwrap(),
+            format!("otpauth://totp/alice?secret={RFC}&issuer=Nouveau")
+        );
+    }
+    #[test]
+    fn steam_and_invalid_keys_are_refused() {
+        let steam = format!("otpauth://totp/Steam:alice?secret={RFC}&encoder=steam");
+        assert_eq!(seed_uri(&steam), Err("Codes Steam non pris en charge"));
+        assert_eq!(
+            seed_uri(&format!("otpauth://steam/alice?secret={RFC}")),
+            Err(STEAM)
+        );
+        for encoder in ["ENCODER=STEAM", "encoder=%73team"] {
+            let raw = format!("otpauth://totp/alice?secret={RFC}&{encoder}");
+            assert_eq!(seed_uri(&raw), Err(STEAM));
+        }
+        for raw in [
+            "",
+            "   ",
+            "GEZD1GNBV",
+            "GEZDGNBVGY3TQOJQ€",
+            "otpauth://totp/Test?issuer=Test",
+        ] {
+            assert_eq!(seed_uri(raw), Err(INVALID));
+        }
+        assert_eq!(
+            seed_uri(&format!("otpauth://hotp/Test?secret={RFC}")),
+            Err(INVALID)
+        );
+    }
+    #[test]
+    fn short_secrets_stay_accepted() {
+        assert!(otp("GEZDGNBVGY3TQOJQ").is_some());
     }
     #[test]
     fn roundtrip() {
