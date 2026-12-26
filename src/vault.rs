@@ -23,10 +23,51 @@ pub fn seed_uri(raw: &str) -> Result<String, &'static str> {
 pub fn otp(s: &str) -> Option<Totp> {
     parse(s).ok().map(|(_, t)| t)
 }
+const OTP: &str = "otp";
+const KP_BASE32: &str = "TimeOtp-Secret-Base32";
+const KP_UTF8: &str = "TimeOtp-Secret";
+const KP_HEX: &str = "TimeOtp-Secret-Hex";
+const KP_BASE64: &str = "TimeOtp-Secret-Base64";
+const KP_LENGTH: &str = "TimeOtp-Length";
+const KP_PERIOD: &str = "TimeOtp-Period";
+const KP_ALGORITHM: &str = "TimeOtp-Algorithm";
+const XC_SEED: &str = "TOTP Seed";
+const XC_SETTINGS: &str = "TOTP Settings";
+/// Every field read by `entry_otp`.
+const OTP_FIELDS: [&str; 10] = [
+    OTP,
+    KP_BASE32,
+    KP_UTF8,
+    KP_HEX,
+    KP_BASE64,
+    KP_LENGTH,
+    KP_PERIOD,
+    KP_ALGORITHM,
+    XC_SEED,
+    XC_SETTINGS,
+];
+/// Removes the 2FA: every field `entry_otp` reads.
+pub fn remove_otp(e: &mut Entry) {
+    for name in OTP_FIELDS {
+        e.fields.remove(name);
+    }
+}
+/// Seconds left before the next code.
+pub fn remaining(t: u64, period: u64) -> u64 {
+    period - t % period
+}
+/// The code to give at `t`: the next one when less than 5 s remain, flagged `true`.
+pub fn code_at(totp: &Totp, t: u64) -> (String, bool) {
+    if remaining(t, totp.step()) < 5 {
+        (totp.generate(t + totp.step()).to_string(), true)
+    } else {
+        (totp.generate(t).to_string(), false)
+    }
+}
 /// The entry's TOTP: `None` without 2FA, else the generator or a message without the secret.
 /// Reads the `otp` field, then the KeePass 2 `TimeOtp-*` fields, then the old KeePassXC fields.
 pub fn entry_otp(e: &Entry) -> Option<Result<Totp, &'static str>> {
-    if let Some(raw) = field(e, "otp") {
+    if let Some(raw) = field(e, OTP) {
         return Some(parse(raw).map(|(_, t)| t));
     }
     keepass2_otp(e).or_else(|| keepassxc_otp(e))
@@ -35,25 +76,25 @@ fn field<'a>(e: &'a Entry, name: &str) -> Option<&'a str> {
     e.get(name).map(str::trim).filter(|v| !v.is_empty())
 }
 fn keepass2_otp(e: &Entry) -> Option<Result<Totp, &'static str>> {
-    let secret = if let Some(v) = field(e, "TimeOtp-Secret-Base32") {
+    let secret = if let Some(v) = field(e, KP_BASE32) {
         clean_secret(v.as_bytes()).and_then(|v| Secret::try_from_base32(v).map_err(|_| INVALID))
-    } else if let Some(v) = e.get("TimeOtp-Secret").filter(|v| !v.is_empty()) {
+    } else if let Some(v) = e.get(KP_UTF8).filter(|v| !v.is_empty()) {
         // Raw UTF-8 bytes, kept as is.
         Ok(Secret::from(v.as_bytes().to_vec()))
-    } else if let Some(v) = field(e, "TimeOtp-Secret-Hex") {
+    } else if let Some(v) = field(e, KP_HEX) {
         decode_hex(v).map(Secret::from).ok_or(INVALID)
     } else {
-        let v = field(e, "TimeOtp-Secret-Base64")?;
+        let v = field(e, KP_BASE64)?;
         decode_base64(v).map(Secret::from).ok_or(INVALID)
     };
     Some((|| {
-        let digits = field(e, "TimeOtp-Length")
+        let digits = field(e, KP_LENGTH)
             .map_or(Ok(6), str::parse)
             .map_err(|_| INVALID)?;
-        let step = field(e, "TimeOtp-Period")
+        let step = field(e, KP_PERIOD)
             .map_or(Ok(30), str::parse)
             .map_err(|_| INVALID)?;
-        let algorithm = match field(e, "TimeOtp-Algorithm") {
+        let algorithm = match field(e, KP_ALGORITHM) {
             None | Some("HMAC-SHA-1") => Algorithm::SHA1,
             Some("HMAC-SHA-256") => Algorithm::SHA256,
             Some("HMAC-SHA-512") => Algorithm::SHA512,
@@ -63,9 +104,9 @@ fn keepass2_otp(e: &Entry) -> Option<Result<Totp, &'static str>> {
     })())
 }
 fn keepassxc_otp(e: &Entry) -> Option<Result<Totp, &'static str>> {
-    let seed = field(e, "TOTP Seed")?;
+    let seed = field(e, XC_SEED)?;
     Some((|| {
-        let (step, digits) = field(e, "TOTP Settings")
+        let (step, digits) = field(e, XC_SETTINGS)
             .unwrap_or("30;6")
             .split_once(';')
             .ok_or(INVALID)?;
@@ -575,6 +616,46 @@ mod tests {
         assert_eq!(decode_base64("TQ"), Some(b"M".to_vec()));
         assert_eq!(decode_base64("-_8"), Some(vec![0xfb, 0xff]));
         assert_eq!(decode_base64("T"), None);
+    }
+    #[test]
+    fn countdown_and_next_code() {
+        assert_eq!(remaining(0, 30), 30);
+        assert_eq!(remaining(25, 30), 5);
+        assert_eq!(remaining(26, 30), 4);
+        assert_eq!(remaining(29, 30), 1);
+        let t = otp(RFC).unwrap();
+        for now in [0, 25] {
+            assert_eq!(code_at(&t, now), (t.generate(now).to_string(), false));
+        }
+        for now in [26, 29] {
+            assert_eq!(code_at(&t, now), (t.generate(now + 30).to_string(), true));
+        }
+        // t=59 is 1 s before a new step: the next code is the one of t=60.
+        assert_eq!(code_at(&t, 59).0, t.generate(60).to_string());
+    }
+    #[test]
+    fn remove_otp_clears_every_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.kdbx");
+        let mut v = Vault::create(path.clone(), "exemple-public").unwrap();
+        let id = {
+            let mut root = v.db.root_mut();
+            let mut e = root.add_entry();
+            e.set_unprotected("Title", "Compte fictif");
+            e.set_protected("Password", "mot-de-passe-fictif");
+            e.set_protected("otp", format!("otpauth://totp/Test?secret={RFC}"));
+            e.set_protected("TimeOtp-Secret-Base32", RFC);
+            e.set_unprotected("TimeOtp-Period", "30");
+            e.set_protected("TOTP Seed", RFC);
+            e.id()
+        };
+        remove_otp(&mut v.db.entry_mut(id).unwrap());
+        v.save("exemple-public").unwrap();
+        let reopened = Vault::open(path, None, "exemple-public").unwrap();
+        let e = reopened.db.entry(id).unwrap();
+        assert!(entry_otp(&e).is_none());
+        assert!(OTP_FIELDS.iter().all(|f| e.get(f).is_none()));
+        assert_eq!(e.get_password(), Some("mot-de-passe-fictif"));
     }
     #[test]
     fn roundtrip() {
