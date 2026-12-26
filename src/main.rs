@@ -254,6 +254,16 @@ const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 fn confirm_ok(at: Instant, last: Instant, now: Instant) -> bool {
     now.duration_since(last) >= CONFIRM_DELAY && now.duration_since(at) <= CONFIRM_WINDOW
 }
+/// Marker of a PC linked to the TPM copy of the master password.
+fn linked_path() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join(".local/share/eadroma-vault/device-linked")
+}
+/// Unlinks this PC: `forget` runs the privileged helper and reports success. The marker is
+/// removed only then, so a cancelled Polkit prompt leaves the PC linked.
+fn forget_device(forget: impl FnOnce() -> bool, linked: &Path) -> bool {
+    forget() && std::fs::remove_file(linked).is_ok()
+}
 fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     clear(panel);
     let name = gtk::Entry::builder()
@@ -287,15 +297,22 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     let notice = msg.clone();
     let p = panel.clone();
     let ses = session.clone();
+    let (secret, key_field) = (pass.clone(), seed.clone());
     panel.append(&button("Enregistrer", move || {
+        // Secret fields are read once then emptied, whatever happens next. GTK keeps its own
+        // buffers: this shortens their exposure, it does not wipe them.
+        let new_pass = Zeroizing::new(pass.text().to_string());
+        let new_seed = Zeroizing::new(seed.text().to_string());
+        pass.set_text("");
+        seed.set_text("");
         if name.text().trim().is_empty() {
             msg.set_text("Nom requis");
             return;
         }
-        let uri = if seed.text().is_empty() {
+        let uri = if new_seed.is_empty() {
             None
         } else {
-            match seed_uri(seed.text().as_str()) {
+            match seed_uri(&new_seed) {
                 Ok(uri) => Some(uri),
                 Err(e) => {
                     msg.set_text(e);
@@ -312,8 +329,8 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
             };
             e.set_unprotected("Title", name.text().as_str());
             e.set_unprotected("UserName", user.text().as_str());
-            if !pass.text().is_empty() {
-                e.set_protected("Password", pass.text().as_str());
+            if !new_pass.is_empty() {
+                e.set_protected("Password", new_pass.as_str());
             }
             if let Some(uri) = uri {
                 e.set_protected("otp", uri);
@@ -331,7 +348,11 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     }));
     let p = panel.clone();
     let ses = session.clone();
-    panel.append(&button("Annuler", move || list(&p, ses.clone(), true)));
+    panel.append(&button("Annuler", move || {
+        secret.set_text("");
+        key_field.set_text("");
+        list(&p, ses.clone(), true)
+    }));
     if let Some(key) = id.filter(|_| has_otp) {
         let p = panel.clone();
         let remove = gtk::Button::with_label("Retirer la 2FA");
@@ -615,6 +636,23 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         msg.set_text("Aucune entrée · utilise ＋ pour en ajouter une")
     }
     countdown(&sc, countdowns);
+    let linked = linked_path();
+    if linked.exists() {
+        let p = panel.clone();
+        let ses = s.clone();
+        let message = msg.clone();
+        panel.append(&button("Dissocier ce PC", move || {
+            if forget_device(|| device::request("forget", None).is_some(), &linked) {
+                // Rebuilt without this button; the fingerprint button is gone at next launch.
+                list(&p, ses.clone(), two);
+                p.append(&label(
+                    "PC dissocié · le mot de passe maître sera demandé au prochain lancement",
+                ));
+            } else {
+                message.set_text("Dissociation annulée ou impossible · le PC reste associé");
+            }
+        }));
+    }
     filter.connect_search_changed(move |f| {
         let q = f.text().to_lowercase();
         for (t, r) in &items {
@@ -725,7 +763,7 @@ fn start(app: &gtk::Application) {
         panel.append(&confirm)
     }
     let link = gtk::CheckButton::with_label("Associer ce PC · TPM et empreinte");
-    let linked = home.join(".local/share/eadroma-vault/device-linked");
+    let linked = linked_path();
     let biometric = device::supported();
     if biometric {
         panel.append(&link)
@@ -781,11 +819,7 @@ fn start(app: &gtk::Application) {
     );
     submit.add_css_class("on");
     panel.append(&submit);
-    if biometric
-        && home
-            .join(".local/share/eadroma-vault/device-linked")
-            .exists()
-    {
+    if biometric && linked_path().exists() {
         let b = submit.clone();
         let note = label("");
         let n = note.clone();
@@ -1018,6 +1052,26 @@ mod tests {
         ] {
             assert!(!locked(out), "{out:?}");
         }
+    }
+    #[test]
+    fn forget_keeps_the_marker_when_the_helper_fails() {
+        // Stand-ins for the privileged helper: never pkexec, Polkit or the TPM.
+        fn run(bin: &'static str) -> impl FnOnce() -> bool {
+            move || Command::new(bin).status().is_ok_and(|s| s.success())
+        }
+        let home = tempfile::tempdir().unwrap();
+        let linked = home.path().join(".local/share/eadroma-vault/device-linked");
+        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        std::fs::write(&linked, b"linked").unwrap();
+        // Cancelled or failed: the PC stays linked.
+        assert!(!forget_device(run("/usr/bin/false"), &linked));
+        assert!(!forget_device(run("/nonexistent/eadroma-unseal"), &linked));
+        assert!(linked.exists());
+        // Success: the marker goes.
+        assert!(forget_device(run("/usr/bin/true"), &linked));
+        assert!(!linked.exists());
+        // Nothing left to remove: reported as a failure.
+        assert!(!forget_device(run("/usr/bin/true"), &linked));
     }
     #[test]
     fn only_ascii_digits_are_typable() {
