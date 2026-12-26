@@ -10,7 +10,7 @@ use std::{
     rc::Rc,
     time::Duration,
 };
-use vault::{Vault, otp, seed_uri};
+use vault::{Vault, entry_otp, seed_uri};
 use zeroize::Zeroizing;
 type Session = Rc<RefCell<(Vault, Zeroizing<String>)>>;
 fn clear(panel: &gtk::Box) {
@@ -235,7 +235,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 continue;
             }
         }
-        if two && e.get_raw_otp_value().is_none() {
+        if two && entry_otp(&e).is_none() {
             continue;
         }
         let title = format!(
@@ -254,9 +254,14 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                     return;
                 };
                 if two {
-                    ent.get_raw_otp_value()
-                        .and_then(otp)
-                        .map(|t| t.generate_current().to_string())
+                    match entry_otp(&ent) {
+                        Some(Ok(t)) => Some(t.generate_current().to_string()),
+                        Some(Err(e)) => {
+                            message.set_text(e);
+                            return;
+                        }
+                        None => None,
+                    }
                 } else {
                     ent.get_password().map(str::to_string)
                 }
@@ -456,7 +461,8 @@ fn start(app: &gtk::Application) {
                 Vault::open(path.clone(), src.clone(), &pw)
             };
             match result {
-                Ok(v) => {
+                Ok(mut v) => {
+                    let skipped = std::mem::take(&mut v.skipped);
                     let failed = biometric
                         && link.is_active()
                         && (device::request("seal", Some(&pw)).is_none()
@@ -465,6 +471,18 @@ fn start(app: &gtk::Application) {
                     list(&p, session, true);
                     if failed {
                         p.append(&label("Association refusée ou TPM indisponible."))
+                    }
+                    // Titles only, never the secret.
+                    if !skipped.is_empty() {
+                        let head = if skipped.len() == 1 {
+                            "1 entrée 2FA ignorée : format non pris en charge".to_owned()
+                        } else {
+                            format!(
+                                "{} entrées 2FA ignorées : format non pris en charge",
+                                skipped.len()
+                            )
+                        };
+                        p.append(&label(&format!("{head}\n{}", skipped.join("\n"))));
                     }
                 }
                 Err(e) => message.set_text(e),

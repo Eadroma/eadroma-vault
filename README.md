@@ -25,7 +25,7 @@ Le script installe un binaire et une entrée de menu dans votre dossier personne
 
 | Action | Résultat |
 | --- | --- |
-| Codes 2FA | Filtre les comptes dotés du champ `otp` |
+| Codes 2FA | Filtre les comptes dotés d’une 2FA : champ `otp`, champs KeePass 2 `TimeOtp-*` (secret Base32, UTF-8, Hex ou Base64, longueur, période, HMAC-SHA-1, -256 ou -512) ou ancien format KeePassXC `TOTP Seed` et `TOTP Settings` |
 | Clic sur un code 2FA | Masque le panneau et tape le code actuel avec `wtype` dans la fenêtre qui reprend le focus. Vérifiez qu’il s’agit du bon champ. Sans `/usr/bin/wtype`, en cas d’échec ou pour un code qui n’est pas fait uniquement de chiffres, copie le code. Si `wtype` ne répond pas en 3 s, il est arrêté et rien n’est copié |
 | Clic sur un mot de passe | Copie le mot de passe, sans saisie : après le masquage, le focus pourrait aller à une autre fenêtre |
 | ＋ ou ✎ | Crée ou modifie une entrée. Accepte une clé Base32 ou une URI `otpauth://totp/` |
@@ -44,7 +44,7 @@ EADROMA_VAULT_IMPORT="$HOME/Documents/exemple.kdbx" ~/.local/bin/eadroma-vault
 
 Répétez la commande jusqu’à la première sauvegarde. Celle-ci écrit un nouveau fichier dans `~/.local/share/eadroma-vault/vault.kdbx`. Le programme vérifie la relecture et les champs principaux avant le remplacement. Lors des modifications suivantes, la version précédente reste dans `vault.kdbx.bak`. Une modification concurrente détectée bloque l’écriture. Évitez les écritures simultanées.
 
-Les nouveaux coffres utilisent KDBX 4, AES-256 et Argon2id. Les fichiers clés, HOTP, les champs OTP propriétaires et les fonctions avancées des autres éditeurs ne sont pas pris en charge. Gardez le fichier original.
+Les nouveaux coffres utilisent KDBX 4, AES-256 et Argon2id. Les fichiers clés, HOTP, les codes Steam et les fonctions avancées des autres éditeurs ne sont pas pris en charge. Après l’import, le panneau indique combien d’entrées 2FA sont ignorées, avec leur titre. Gardez le fichier original.
 
 ## Empreinte et TPM 2.0 en option
 
