@@ -12,3 +12,4 @@ button.danger:hover {color:#ff9aa6;border-color:#ff7a8a;background:rgba(255,122,
 button:focus-visible,checkbutton:focus-visible {outline:2px solid #fa87ca;outline-offset:-2px;}
 button:disabled {color:rgba(244,246,255,.4);background:rgba(163,198,255,.05);border-color:rgba(191,225,255,.08);}
 button.danger:disabled {color:rgba(255,122,138,.45);}
+button:disabled:focus-visible {outline-color:rgba(250,135,202,.5);}

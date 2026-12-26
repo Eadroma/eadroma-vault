@@ -256,8 +256,9 @@ const EDITOR_HINT: &str = "Les champs secrets vides restent inchangés.";
 /// No confirmation is taken in the second after the last activation (double click, held Enter).
 const CONFIRM_DELAY: Duration = Duration::from_secs(1);
 /// Greys `b` for `CONFIRM_DELAY` after it appears or changes into a confirmation, so a click
-/// or a held key meant for what was there before cannot trigger it.
-fn hold(b: &gtk::Button) {
+/// or a held key meant for what was there before cannot trigger it. `back` runs when it is
+/// enabled again.
+fn hold(b: &gtk::Button, back: impl FnOnce() + 'static) {
     let focused = b.has_focus();
     b.set_sensitive(false);
     let weak = b.downgrade();
@@ -266,6 +267,7 @@ fn hold(b: &gtk::Button) {
             return;
         };
         b.set_sensitive(true);
+        back();
         // If greying took the keyboard focus away, give it back unless it went elsewhere.
         if focused && b.root().is_some_and(|r| r.focus().is_none()) {
             b.grab_focus();
@@ -278,6 +280,36 @@ const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 /// being at `last`.
 fn confirm_ok(at: Instant, last: Instant, now: Instant) -> bool {
     now.duration_since(last) >= CONFIRM_DELAY && now.duration_since(at) <= CONFIRM_WINDOW
+}
+/// What an activation of a two-step button does.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// First step: asks for confirmation.
+    Arm,
+    /// Too soon after the previous activation (double click, held key): ignored.
+    Wait,
+    /// Confirmed.
+    Go,
+}
+/// Decision for an activation at `now`. `armed` is (armed at, last activation), and the new
+/// state comes back with the step. Each ignored activation restarts the quiet second.
+fn confirm_step(
+    armed: Option<(Instant, Instant)>,
+    now: Instant,
+) -> (Step, Option<(Instant, Instant)>) {
+    match armed {
+        Some((at, last)) if confirm_ok(at, last, now) => (Step::Go, None),
+        Some((at, last)) if now.duration_since(last) < CONFIRM_DELAY => {
+            (Step::Wait, Some((at, now)))
+        }
+        _ => (Step::Arm, Some((now, now))),
+    }
+}
+/// The button is enabled again at `now` after its greyed second. It received nothing while
+/// greyed, so a key held all along would confirm on its next repeat: count the return as an
+/// activation, and the quiet second starts over.
+fn confirm_back(armed: Option<(Instant, Instant)>, now: Instant) -> Option<(Instant, Instant)> {
+    armed.map(|(at, _)| (at, now))
 }
 /// Marker of a PC linked to the TPM copy of the master password.
 fn linked_path() -> PathBuf {
@@ -430,17 +462,17 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
         let armed = Rc::new(Cell::new(None::<(Instant, Instant)>));
         remove.connect_clicked(move |b| {
             let now = Instant::now();
-            match armed.get() {
-                Some((at, last)) if confirm_ok(at, last, now) => {}
-                // Too soon (double click, held Enter): ignored, and the quiet second restarts.
-                Some((at, last)) if now.duration_since(last) < CONFIRM_DELAY => {
-                    armed.set(Some((at, now)));
-                    return;
-                }
-                _ => {
-                    armed.set(Some((now, now)));
+            let (step, next) = confirm_step(armed.get(), now);
+            armed.set(next);
+            match step {
+                Step::Go => {}
+                Step::Wait => return,
+                Step::Arm => {
                     b.set_label("Confirmer le retrait");
-                    hold(b);
+                    let state = armed.clone();
+                    hold(b, move || {
+                        state.set(confirm_back(state.get(), Instant::now()))
+                    });
                     notice.set_text("La clé 2FA sera effacée du coffre, historique compris.");
                     // Not confirmed in time: back to the first step, without blocking GTK.
                     let (button, state, text) = (b.downgrade(), armed.clone(), notice.downgrade());
@@ -458,7 +490,6 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
                     return;
                 }
             }
-            armed.set(None);
             let mut s = session.borrow_mut();
             let (v, pw) = &mut *s;
             let Some(mut e) = v.db.entry_mut(key) else {
@@ -722,7 +753,8 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 p.append(&label(&text));
             }
         });
-        hold(&unlink);
+        // Single step: Polkit asks for the confirmation.
+        hold(&unlink, || {});
         panel.append(&unlink);
     }
     filter.connect_search_changed(move |f| {
@@ -1057,6 +1089,41 @@ mod tests {
         assert!(skipped_details(&many[..6]).ends_with("\net 1 autre"));
         let long = format!("{}\nsuite", "é".repeat(100));
         assert_eq!(skipped_details(&[long]), format!("{}…", "é".repeat(40)));
+    }
+    #[test]
+    fn held_enter_through_the_greyed_second_does_not_confirm() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // Enter pressed at 0 and held 1.5 s, one repeat every 30 ms.
+        let (step, armed) = confirm_step(None, at(0));
+        assert_eq!(step, Step::Arm);
+        // Greyed until 1000 ms: no repeat reaches the button. Without `confirm_back`, the
+        // first repeat after it would confirm.
+        assert_eq!(confirm_step(armed, at(1020)).0, Step::Go);
+        let mut armed = confirm_back(armed, at(1000));
+        for ms in (1020..=1500).step_by(30) {
+            let (step, next) = confirm_step(armed, at(ms));
+            assert_eq!(step, Step::Wait, "{ms} ms");
+            armed = next;
+        }
+        // Released at 1500, pressed again more than a second after the last repeat.
+        assert_eq!(confirm_step(armed, at(2400)).0, Step::Wait);
+        let (step, armed) = confirm_step(armed, at(3500));
+        assert_eq!((step, armed), (Step::Go, None));
+    }
+    #[test]
+    fn confirm_step_delay_and_window() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let (_, armed) = confirm_step(None, at(0));
+        let armed = confirm_back(armed, at(1000));
+        // The quiet second counts from the return of the button.
+        assert_eq!(confirm_step(armed, at(1999)).0, Step::Wait);
+        assert_eq!(confirm_step(armed, at(2000)).0, Step::Go);
+        assert_eq!(confirm_step(armed, at(5000)).0, Step::Go);
+        // Expired: a new first step.
+        assert_eq!(confirm_step(armed, at(5001)).0, Step::Arm);
+        assert_eq!(confirm_back(None, at(1000)), None);
     }
     #[test]
     fn removal_needs_a_late_enough_confirmation() {
