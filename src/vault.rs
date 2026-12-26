@@ -1,7 +1,7 @@
 use keepass::{
     Database, DatabaseKey,
     config::{DatabaseConfig, KdfConfig},
-    db::Entry,
+    db::{Entry, History},
 };
 use std::{fs, io::Write, path::PathBuf};
 use totp_rs::{Algorithm, Builder, Secret, Totp, TotpError};
@@ -46,12 +46,28 @@ const OTP_FIELDS: [&str; 10] = [
     XC_SEED,
     XC_SETTINGS,
 ];
-/// Removes the 2FA: every field `entry_otp` reads.
+/// Removes the 2FA: every field `entry_otp` reads, from the entry and from each version of
+/// its history, so the secret does not stay in the file.
 pub fn remove_otp(e: &mut Entry) {
     for name in OTP_FIELDS {
         e.fields.remove(name);
     }
+    // History versions are only reachable read-only: rebuild it, oldest version first since
+    // `add_entry` inserts at the top.
+    if let Some(old) = e.history.take() {
+        let mut history = History::default();
+        for version in old.get_entries().iter().rev() {
+            let mut version = version.clone();
+            for name in OTP_FIELDS {
+                version.fields.remove(name);
+            }
+            history.add_entry(version);
+        }
+        e.history = Some(history);
+    }
 }
+/// Longest accepted TOTP period: one day.
+const MAX_PERIOD: u64 = 86_400;
 /// Seconds left before the next code.
 pub fn remaining(t: u64, period: u64) -> u64 {
     period - t % period
@@ -67,10 +83,18 @@ pub fn code_at(totp: &Totp, t: u64) -> (String, bool) {
 /// The entry's TOTP: `None` without 2FA, else the generator or a message without the secret.
 /// Reads the `otp` field, then the KeePass 2 `TimeOtp-*` fields, then the old KeePassXC fields.
 pub fn entry_otp(e: &Entry) -> Option<Result<Totp, &'static str>> {
-    if let Some(raw) = field(e, OTP) {
-        return Some(parse(raw).map(|(_, t)| t));
-    }
-    keepass2_otp(e).or_else(|| keepassxc_otp(e))
+    let otp = if let Some(raw) = field(e, OTP) {
+        parse(raw).map(|(_, t)| t)
+    } else {
+        keepass2_otp(e).or_else(|| keepassxc_otp(e))?
+    };
+    Some(otp.and_then(|t| {
+        if (1..=MAX_PERIOD).contains(&t.step()) {
+            Ok(t)
+        } else {
+            Err(INVALID)
+        }
+    }))
 }
 fn field<'a>(e: &'a Entry, name: &str) -> Option<&'a str> {
     e.get(name).map(str::trim).filter(|v| !v.is_empty())
@@ -204,7 +228,7 @@ fn parse(raw: &str) -> Result<(String, Totp), &'static str> {
         }
         Err(_) => return Err(INVALID),
     };
-    if t.step() > 0 {
+    if (1..=MAX_PERIOD).contains(&t.step()) {
         Ok((uri, t))
     } else {
         Err(INVALID)
@@ -585,7 +609,17 @@ mod tests {
         assert_eq!(t.step(), 60);
     }
     #[test]
+    fn period_is_at_most_one_day() {
+        let day = otp_of(&[("TimeOtp-Secret-Base32", RFC), ("TimeOtp-Period", "86400")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(day.step(), 86_400);
+        let uri = format!("otpauth://totp/Test?secret={RFC}&period=86401");
+        assert_eq!(seed_uri(&uri), Err(INVALID));
+    }
+    #[test]
     fn unsupported_entry_formats_are_errors() {
+        let long_period = format!("otpauth://totp/Test?secret={RFC}&period=86401");
         assert!(otp_of(&[("Title", "Sans 2FA"), ("otp", "  ")]).is_none());
         let err = |fields: &[(&str, &str)]| otp_of(fields).unwrap().err();
         assert_eq!(
@@ -599,6 +633,9 @@ mod tests {
             ],
             vec![("TimeOtp-Secret-Base32", RFC), ("TimeOtp-Length", "9")],
             vec![("TimeOtp-Secret-Base32", RFC), ("TimeOtp-Period", "0")],
+            vec![("TimeOtp-Secret-Base32", RFC), ("TimeOtp-Period", "86401")],
+            vec![("TOTP Seed", RFC), ("TOTP Settings", "86401;6")],
+            vec![("otp", &long_period)],
             vec![("TimeOtp-Secret-Hex", "313")],
             vec![("TimeOtp-Secret-Base64", "MTIz*")],
             vec![("TimeOtp-Secret", "court")],
@@ -656,6 +693,75 @@ mod tests {
         assert!(entry_otp(&e).is_none());
         assert!(OTP_FIELDS.iter().all(|f| e.get(f).is_none()));
         assert_eq!(e.get_password(), Some("mot-de-passe-fictif"));
+    }
+    #[test]
+    fn remove_otp_keeps_unrelated_fields() {
+        let mut v = Vault::create(
+            tempfile::tempdir().unwrap().path().join("test.kdbx"),
+            "exemple-public",
+        )
+        .unwrap();
+        let id = {
+            let mut root = v.db.root_mut();
+            let mut e = root.add_entry();
+            e.set_unprotected("Title", "Compte fictif");
+            e.set_unprotected("UserName", "utilisateur-fictif");
+            e.set_protected("Password", "mot-de-passe-fictif");
+            e.set_protected("Code de secours", "0000-fictif");
+            e.set_unprotected("TOTP Seed note", "champ sans rapport");
+            e.set_protected("otp", format!("otpauth://totp/Test?secret={RFC}"));
+            e.id()
+        };
+        remove_otp(&mut v.db.entry_mut(id).unwrap());
+        let e = v.db.entry(id).unwrap();
+        assert!(e.get("otp").is_none());
+        assert_eq!(e.get_title(), Some("Compte fictif"));
+        assert_eq!(e.get_username(), Some("utilisateur-fictif"));
+        assert_eq!(e.get_password(), Some("mot-de-passe-fictif"));
+        assert_eq!(e.get("Code de secours"), Some("0000-fictif"));
+        assert_eq!(e.get("TOTP Seed note"), Some("champ sans rapport"));
+    }
+    #[test]
+    fn remove_otp_clears_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.kdbx");
+        let mut v = Vault::create(path.clone(), "exemple-public").unwrap();
+        let id = {
+            let mut root = v.db.root_mut();
+            let mut e = root.add_entry();
+            e.set_unprotected("Title", "Ancien titre fictif");
+            e.set_protected("otp", format!("otpauth://totp/Test?secret={RFC}"));
+            e.set_protected("TimeOtp-Secret-Base32", RFC);
+            e.id()
+        };
+        // Two history versions that hold the 2FA, then a current version.
+        for title in ["Titre fictif 2", "Titre fictif 3"] {
+            let mut e = v.db.entry_mut(id).unwrap();
+            let mut tracked = e.track_changes();
+            tracked.set_unprotected("Title", title);
+        }
+        {
+            let e = v.db.entry(id).unwrap();
+            let versions = e.history.as_ref().unwrap().get_entries();
+            assert_eq!(versions.len(), 2);
+            assert!(versions.iter().all(|h| h.get("otp").is_some()));
+        }
+        remove_otp(&mut v.db.entry_mut(id).unwrap());
+        v.save("exemple-public").unwrap();
+        let reopened = Vault::open(path, None, "exemple-public").unwrap();
+        let e = reopened.db.entry(id).unwrap();
+        assert!(entry_otp(&e).is_none());
+        let versions = e.history.as_ref().unwrap().get_entries();
+        let titles: Vec<_> = versions.iter().map(|h| h.get_title()).collect();
+        // Same versions, same order (newest first).
+        assert_eq!(
+            titles,
+            [Some("Titre fictif 2"), Some("Ancien titre fictif")]
+        );
+        for h in versions {
+            assert!(entry_otp(h).is_none());
+            assert!(OTP_FIELDS.iter().all(|f| h.get(f).is_none()));
+        }
     }
     #[test]
     fn roundtrip() {

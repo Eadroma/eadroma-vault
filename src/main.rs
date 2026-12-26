@@ -116,17 +116,18 @@ fn now() -> u64 {
 }
 const SKIPPED_SHOWN: usize = 5;
 const SKIPPED_TITLE_CHARS: usize = 40;
-/// Imported entries whose 2FA was skipped: titles only, never the secret, cut so a long
-/// list or title cannot push the panel off screen.
-fn skipped_message(skipped: &[String]) -> String {
-    let mut text = if skipped.len() == 1 {
+/// One-line summary of the imported entries whose 2FA was skipped.
+fn skipped_head(count: usize) -> String {
+    if count == 1 {
         "1 entrée 2FA ignorée : format non pris en charge".to_owned()
     } else {
-        format!(
-            "{} entrées 2FA ignorées : format non pris en charge",
-            skipped.len()
-        )
-    };
+        format!("{count} entrées 2FA ignorées : format non pris en charge")
+    }
+}
+/// Their titles, shown on demand: never the secret, cut so a long list or title cannot push
+/// the panel off screen.
+fn skipped_details(skipped: &[String]) -> String {
+    let mut lines = vec![];
     for title in skipped.iter().take(SKIPPED_SHOWN) {
         let one_line: String = title
             .chars()
@@ -136,15 +137,42 @@ fn skipped_message(skipped: &[String]) -> String {
         if one_line.chars().count() > SKIPPED_TITLE_CHARS {
             short.push('…');
         }
-        text.push('\n');
-        text.push_str(&short);
+        lines.push(short);
     }
     match skipped.len().saturating_sub(SKIPPED_SHOWN) {
         0 => {}
-        1 => text.push_str("\net 1 autre"),
-        n => text.push_str(&format!("\net {n} autres")),
+        1 => lines.push("et 1 autre".to_owned()),
+        n => lines.push(format!("et {n} autres")),
     }
-    text
+    lines.join("\n")
+}
+/// The import notice: one line, « Voir » unfolds the titles, « Fermer » removes it.
+fn skipped_notice(skipped: &[String]) -> gtk::Box {
+    let notice = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let head = label(&skipped_head(skipped.len()));
+    head.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    let details = label(&skipped_details(skipped));
+    details.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    details.set_visible(false);
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let shown = details.clone();
+    let see = gtk::Button::with_label("Voir");
+    see.connect_clicked(move |b| {
+        let open = !shown.is_visible();
+        shown.set_visible(open);
+        b.set_label(if open { "Replier" } else { "Voir" });
+    });
+    actions.append(&see);
+    let n = notice.clone();
+    actions.append(&button("Fermer", move || {
+        if let Some(parent) = n.parent().and_downcast::<gtk::Box>() {
+            parent.remove(&n)
+        }
+    }));
+    notice.append(&head);
+    notice.append(&actions);
+    notice.append(&details);
+    notice
 }
 fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     clear(panel);
@@ -176,6 +204,7 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     panel.append(&seed);
     let msg = label("Les champs secrets vides restent inchangés.");
     panel.append(&msg);
+    let notice = msg.clone();
     let p = panel.clone();
     let ses = session.clone();
     panel.append(&button("Enregistrer", move || {
@@ -220,11 +249,23 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
         drop(s);
         list(&p, ses.clone(), true)
     }));
+    let p = panel.clone();
+    let ses = session.clone();
+    panel.append(&button("Annuler", move || list(&p, ses.clone(), true)));
     if let Some(key) = id.filter(|_| has_otp) {
         let p = panel.clone();
-        let ses = session.clone();
-        panel.append(&button("Retirer la 2FA", move || {
-            let mut s = ses.borrow_mut();
+        let remove = gtk::Button::with_label("Retirer la 2FA");
+        remove.add_css_class("danger");
+        // Kept apart from the other buttons: it deletes the 2FA secret.
+        remove.set_margin_top(18);
+        remove.connect_clicked(move |b| {
+            // First click (or Enter) only asks for confirmation.
+            if b.label().as_deref() != Some("Confirmer le retrait") {
+                b.set_label("Confirmer le retrait");
+                notice.set_text("La clé 2FA sera effacée du coffre, historique compris.");
+                return;
+            }
+            let mut s = session.borrow_mut();
             let (v, pw) = &mut *s;
             let Some(mut e) = v.db.entry_mut(key) else {
                 return;
@@ -238,11 +279,10 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
                 return;
             }
             drop(s);
-            list(&p, ses.clone(), true)
-        }));
+            list(&p, session.clone(), true)
+        });
+        panel.append(&remove);
     }
-    let p = panel.clone();
-    panel.append(&button("Annuler", move || list(&p, session.clone(), true)));
 }
 /// Prefix of the click message when the next code was given.
 fn note(next: bool) -> &'static str {
@@ -275,10 +315,15 @@ fn countdown(list: &gtk::ScrolledWindow, labels: Vec<(glib::WeakRef<gtk::Label>,
     let weak = list.downgrade();
     let owned = source.clone();
     let id = glib::timeout_add_seconds_local(1, move || {
-        if weak.upgrade().is_some_and(|l| l.parent().is_some()) && tick().is_continue() {
+        let Some(l) = weak.upgrade().filter(|l| l.parent().is_some()) else {
+            // Returning Break removes the source: forget its id so it is not removed twice.
+            owned.borrow_mut().take();
+            return glib::ControlFlow::Break;
+        };
+        // Hidden panel: nothing to draw, but the timer keeps running for when it comes back.
+        if !l.root().is_some_and(|w| w.is_visible()) || tick().is_continue() {
             return glib::ControlFlow::Continue;
         }
-        // Returning Break removes the source: forget its id so it is not removed twice.
         owned.borrow_mut().take();
         glib::ControlFlow::Break
     });
@@ -347,8 +392,9 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         }
         let step = match entry_otp(&e) {
             None if two => continue,
-            Some(Ok(t)) => Some(t.step()),
-            _ => None,
+            Some(Ok(t)) => Some(Ok(t.step())),
+            Some(Err(_)) => Some(Err(())),
+            None => None,
         };
         let title = format!(
             "{}   {}",
@@ -426,11 +472,19 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         text.set_hexpand(true);
         let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         inner.append(&text);
-        if let Some(step) = step.filter(|_| two) {
-            let count = gtk::Label::new(None);
-            count.add_css_class("countdown");
-            inner.append(&count);
-            countdowns.push((count.downgrade(), step));
+        match step {
+            Some(Ok(step)) if two => {
+                let count = gtk::Label::new(None);
+                count.add_css_class("countdown");
+                inner.append(&count);
+                countdowns.push((count.downgrade(), step));
+            }
+            Some(Err(())) if two => {
+                let unsupported = gtk::Label::new(Some("Format non pris en charge"));
+                unsupported.add_css_class("unsupported");
+                inner.append(&unsupported);
+            }
+            _ => {}
         }
         b.set_child(Some(&inner));
         b.set_hexpand(true);
@@ -602,9 +656,7 @@ fn start(app: &gtk::Application) {
                     }
                     // Titles only, never the secret.
                     if !skipped.is_empty() {
-                        let note = label(&skipped_message(&skipped));
-                        note.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-                        p.append(&note);
+                        p.append(&skipped_notice(&skipped));
                     }
                 }
                 Err(e) => message.set_text(e),
@@ -683,25 +735,25 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn skipped_message_is_bounded() {
+    fn skipped_notice_is_bounded() {
         assert_eq!(
-            skipped_message(&["Compte fictif".into()]),
-            "1 entrée 2FA ignorée : format non pris en charge\nCompte fictif"
+            skipped_head(1),
+            "1 entrée 2FA ignorée : format non pris en charge"
         );
+        assert_eq!(
+            skipped_head(40),
+            "40 entrées 2FA ignorées : format non pris en charge"
+        );
+        assert_eq!(skipped_details(&["Compte fictif".into()]), "Compte fictif");
         let many: Vec<String> = (1..=40).map(|i| format!("Compte {i}")).collect();
-        let text = skipped_message(&many);
-        assert_eq!(text.lines().count(), 1 + 5 + 1);
-        assert!(text.starts_with("40 entrées 2FA ignorées"));
-        assert!(text.contains("\nCompte 5\n") && !text.contains("Compte 6\n"));
+        let text = skipped_details(&many);
+        assert_eq!(text.lines().count(), 5 + 1);
+        assert!(text.starts_with("Compte 1\n") && text.contains("\nCompte 5\n"));
+        assert!(!text.contains("Compte 6\n"));
         assert!(text.ends_with("\net 35 autres"));
-        assert!(skipped_message(&many[..6]).ends_with("\net 1 autre"));
+        assert!(skipped_details(&many[..6]).ends_with("\net 1 autre"));
         let long = format!("{}\nsuite", "é".repeat(100));
-        let text = skipped_message(&[long]);
-        assert_eq!(text.lines().count(), 2);
-        assert_eq!(
-            text.lines().nth(1),
-            Some(format!("{}…", "é".repeat(40)).as_str())
-        );
+        assert_eq!(skipped_details(&[long]), format!("{}…", "é".repeat(40)));
     }
     #[test]
     fn only_ascii_digits_are_typable() {

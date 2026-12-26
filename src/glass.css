@@ -6,3 +6,6 @@ button:hover,button.on {background:rgba(38,220,255,.18);color:#97f6ff;border-col
 entry:focus-within,passwordentry:focus-within {border-color:#fa87ca;}
 .countdown {color:#81edff;font-feature-settings:"tnum";}
 .countdown.soon {color:#fa87ca;}
+.unsupported {color:rgba(236,246,255,.6);}
+button.danger {color:#ff7a8a;}
+button.danger:hover {color:#ff9aa6;border-color:#ff7a8a;background:rgba(255,122,138,.12);}
