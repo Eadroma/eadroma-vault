@@ -1,13 +1,16 @@
 use keepass::{
     Database, DatabaseKey,
     config::{DatabaseConfig, KdfConfig},
+    db::Entry,
 };
 use std::{fs, io::Write, path::PathBuf};
-use totp_rs::{Totp, TotpError};
+use totp_rs::{Algorithm, Builder, Secret, Totp, TotpError};
 pub struct Vault {
     pub db: Database,
     pub path: PathBuf,
     old: Option<Vec<u8>>,
+    /// Titles of imported entries whose 2FA format is not supported.
+    pub skipped: Vec<String>,
 }
 const INVALID: &str = "Clé TOTP invalide";
 const STEAM: &str = "Codes Steam non pris en charge";
@@ -16,8 +19,130 @@ const STEAM: &str = "Codes Steam non pris en charge";
 pub fn seed_uri(raw: &str) -> Result<String, &'static str> {
     parse(raw).map(|(uri, _)| uri)
 }
+#[cfg(test)]
 pub fn otp(s: &str) -> Option<Totp> {
     parse(s).ok().map(|(_, t)| t)
+}
+/// The entry's TOTP: `None` without 2FA, else the generator or a message without the secret.
+/// Reads the `otp` field, then the KeePass 2 `TimeOtp-*` fields, then the old KeePassXC fields.
+pub fn entry_otp(e: &Entry) -> Option<Result<Totp, &'static str>> {
+    if let Some(raw) = field(e, "otp") {
+        return Some(parse(raw).map(|(_, t)| t));
+    }
+    keepass2_otp(e).or_else(|| keepassxc_otp(e))
+}
+fn field<'a>(e: &'a Entry, name: &str) -> Option<&'a str> {
+    e.get(name).map(str::trim).filter(|v| !v.is_empty())
+}
+fn keepass2_otp(e: &Entry) -> Option<Result<Totp, &'static str>> {
+    let secret = if let Some(v) = field(e, "TimeOtp-Secret-Base32") {
+        clean_secret(v.as_bytes()).and_then(|v| Secret::try_from_base32(v).map_err(|_| INVALID))
+    } else if let Some(v) = e.get("TimeOtp-Secret").filter(|v| !v.is_empty()) {
+        // Raw UTF-8 bytes, kept as is.
+        Ok(Secret::from(v.as_bytes().to_vec()))
+    } else if let Some(v) = field(e, "TimeOtp-Secret-Hex") {
+        decode_hex(v).map(Secret::from).ok_or(INVALID)
+    } else {
+        let v = field(e, "TimeOtp-Secret-Base64")?;
+        decode_base64(v).map(Secret::from).ok_or(INVALID)
+    };
+    Some((|| {
+        let digits = field(e, "TimeOtp-Length")
+            .map_or(Ok(6), str::parse)
+            .map_err(|_| INVALID)?;
+        let step = field(e, "TimeOtp-Period")
+            .map_or(Ok(30), str::parse)
+            .map_err(|_| INVALID)?;
+        let algorithm = match field(e, "TimeOtp-Algorithm") {
+            None | Some("HMAC-SHA-1") => Algorithm::SHA1,
+            Some("HMAC-SHA-256") => Algorithm::SHA256,
+            Some("HMAC-SHA-512") => Algorithm::SHA512,
+            Some(_) => return Err(INVALID),
+        };
+        from_secret(secret?, algorithm, digits, step)
+    })())
+}
+fn keepassxc_otp(e: &Entry) -> Option<Result<Totp, &'static str>> {
+    let seed = field(e, "TOTP Seed")?;
+    Some((|| {
+        let (step, digits) = field(e, "TOTP Settings")
+            .unwrap_or("30;6")
+            .split_once(';')
+            .ok_or(INVALID)?;
+        // `S` stands for Steam codes.
+        if digits.trim().eq_ignore_ascii_case("s") {
+            return Err(STEAM);
+        }
+        let step = step.trim().parse().map_err(|_| INVALID)?;
+        let digits = digits.trim().parse().map_err(|_| INVALID)?;
+        let secret =
+            Secret::try_from_base32(clean_secret(seed.as_bytes())?).map_err(|_| INVALID)?;
+        from_secret(secret, Algorithm::SHA1, digits, step)
+    })())
+}
+/// Builds from decoded bytes, keeping the 80-bit minimum of `build`.
+fn from_secret(
+    secret: Secret,
+    algorithm: Algorithm,
+    digits: u8,
+    step: u64,
+) -> Result<Totp, &'static str> {
+    let b = Builder::new()
+        .with_algorithm(algorithm)
+        .with_digits(digits)
+        .with_step_duration(step)
+        .with_secret(secret);
+    match b.clone().build() {
+        Ok(t) => Ok(t),
+        // Some existing issuers provision 80-bit secrets.
+        Err(TotpError::SecretTooShort { bits: 80..=127 })
+            if (6..=8).contains(&digits) && step > 0 =>
+        {
+            Ok(b.build_noncompliant())
+        }
+        Err(_) => Err(INVALID),
+    }
+}
+fn decode_hex(v: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u32> = v
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_digit(16))
+        .collect::<Option<_>>()?;
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
+        return None;
+    }
+    Some(digits.chunks(2).map(|p| (p[0] * 16 + p[1]) as u8).collect())
+}
+/// Standard or URL-safe alphabet, padding optional.
+fn decode_base64(v: &str) -> Option<Vec<u8>> {
+    let v: Vec<u8> = v.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let v = v
+        .strip_suffix(b"==")
+        .or_else(|| v.strip_suffix(b"="))
+        .unwrap_or(&v);
+    if v.is_empty() || v.len() % 4 == 1 {
+        return None;
+    }
+    let (mut out, mut acc, mut bits) = (Vec::with_capacity(v.len() * 3 / 4), 0u32, 0);
+    for &c in v {
+        let n = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(n);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 fn parse(raw: &str) -> Result<(String, Totp), &'static str> {
     let raw = raw.trim();
@@ -158,6 +283,7 @@ impl Vault {
             path,
             db: Database::new(),
             old: None,
+            skipped: vec![],
         };
         v.save(p).map_err(|_| "Création impossible")?;
         Ok(v)
@@ -168,6 +294,7 @@ impl Vault {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             _ => return Err("Lecture impossible"),
         };
+        let importing = old.is_none() && source.is_some();
         let db = if let Some(bytes) = &old {
             Database::parse(bytes, key(p))
         } else if let Some(src) = source {
@@ -179,7 +306,20 @@ impl Vault {
             return Err("Aucun coffre configuré");
         }
         .map_err(|_| "Mot de passe incorrect ou fichier incompatible")?;
-        Ok(Self { db, path, old })
+        let skipped = if importing {
+            db.iter_all_entries()
+                .filter(|e| matches!(entry_otp(e), Some(Err(_))))
+                .map(|e| e.get_title().unwrap_or("Sans titre").to_owned())
+                .collect()
+        } else {
+            vec![]
+        };
+        Ok(Self {
+            db,
+            path,
+            old,
+            skipped,
+        })
     }
     pub fn save(&mut self, p: &str) -> Result<(), Box<dyn std::error::Error>> {
         if self.old.is_none() {
@@ -337,6 +477,105 @@ mod tests {
     fn short_secrets_stay_accepted() {
         assert!(otp("GEZDGNBVGY3TQOJQ").is_some());
     }
+    fn otp_of(fields: &[(&str, &str)]) -> Option<Result<Totp, &'static str>> {
+        let mut db = Database::new();
+        let mut root = db.root_mut();
+        let mut e = root.add_entry();
+        for (k, v) in fields {
+            e.set_protected(*k, *v);
+        }
+        let id = e.id();
+        entry_otp(&db.entry(id).unwrap())
+    }
+    fn entry_code(fields: &[(&str, &str)]) -> String {
+        otp_of(fields).unwrap().unwrap().generate(59).to_string()
+    }
+    #[test]
+    fn every_entry_format_gives_the_same_code() {
+        let uri = format!("otpauth://totp/Test?secret={RFC}");
+        for fields in [
+            vec![("otp", uri.as_str())],
+            vec![(
+                "TimeOtp-Secret-Base32",
+                "gezd gnbv gy3t qojq gezd gnbv gy3t qojq",
+            )],
+            vec![("TimeOtp-Secret", "12345678901234567890")],
+            vec![(
+                "TimeOtp-Secret-Hex",
+                "3132333435363738393031323334353637383930",
+            )],
+            vec![("TimeOtp-Secret-Base64", "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=")],
+            vec![("TOTP Seed", RFC)],
+            vec![("TOTP Seed", RFC), ("TOTP Settings", "30;6")],
+        ] {
+            assert_eq!(entry_code(&fields), "287082");
+        }
+        assert_eq!(
+            entry_code(&[("TOTP Seed", RFC), ("TOTP Settings", "30;8")]),
+            "94287082"
+        );
+        // The `otp` field comes first.
+        assert_eq!(
+            entry_code(&[("otp", &uri), ("TimeOtp-Secret", "invalide")]),
+            "287082"
+        );
+    }
+    #[test]
+    fn keepass2_settings_follow_rfc6238_vectors() {
+        let sha256 = entry_code(&[
+            ("TimeOtp-Secret", "12345678901234567890123456789012"),
+            ("TimeOtp-Algorithm", "HMAC-SHA-256"),
+            ("TimeOtp-Length", "8"),
+        ]);
+        assert_eq!(sha256, "46119246");
+        let sha512 = entry_code(&[
+            (
+                "TimeOtp-Secret",
+                "1234567890123456789012345678901234567890123456789012345678901234",
+            ),
+            ("TimeOtp-Algorithm", "HMAC-SHA-512"),
+            ("TimeOtp-Length", "8"),
+            ("TimeOtp-Period", "30"),
+        ]);
+        assert_eq!(sha512, "90693936");
+        let t = otp_of(&[("TimeOtp-Secret-Base32", RFC), ("TimeOtp-Period", "60")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.step(), 60);
+    }
+    #[test]
+    fn unsupported_entry_formats_are_errors() {
+        assert!(otp_of(&[("Title", "Sans 2FA"), ("otp", "  ")]).is_none());
+        let err = |fields: &[(&str, &str)]| otp_of(fields).unwrap().err();
+        assert_eq!(
+            err(&[("TOTP Seed", RFC), ("TOTP Settings", "30;S")]),
+            Some(STEAM)
+        );
+        for fields in [
+            vec![
+                ("TimeOtp-Secret-Base32", RFC),
+                ("TimeOtp-Algorithm", "HMAC-MD5"),
+            ],
+            vec![("TimeOtp-Secret-Base32", RFC), ("TimeOtp-Length", "9")],
+            vec![("TimeOtp-Secret-Base32", RFC), ("TimeOtp-Period", "0")],
+            vec![("TimeOtp-Secret-Hex", "313")],
+            vec![("TimeOtp-Secret-Base64", "MTIz*")],
+            vec![("TimeOtp-Secret", "court")],
+            vec![("TOTP Seed", "GEZD1")],
+            vec![("TOTP Seed", RFC), ("TOTP Settings", "trente")],
+        ] {
+            assert_eq!(err(&fields), Some(INVALID));
+        }
+    }
+    #[test]
+    fn hex_and_base64_decoders() {
+        assert_eq!(decode_hex("0aFf 10"), Some(vec![0x0a, 0xff, 0x10]));
+        assert_eq!(decode_base64("TWE="), Some(b"Ma".to_vec()));
+        assert_eq!(decode_base64("TWFu"), Some(b"Man".to_vec()));
+        assert_eq!(decode_base64("TQ"), Some(b"M".to_vec()));
+        assert_eq!(decode_base64("-_8"), Some(vec![0xfb, 0xff]));
+        assert_eq!(decode_base64("T"), None);
+    }
     #[test]
     fn roundtrip() {
         let dir = tempfile::tempdir().unwrap();
@@ -345,6 +584,7 @@ mod tests {
             path: path.clone(),
             db: Database::new(),
             old: None,
+            skipped: vec![],
         };
         v.db.root_mut()
             .add_entry()
@@ -373,9 +613,15 @@ mod import_tests {
             "otp",
             "otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
         );
+        let mut root = v.db.root_mut();
+        let mut bad = root.add_entry();
+        bad.set_unprotected("Title", "Compte Steam fictif");
+        bad.set_protected("TOTP Seed", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        bad.set_protected("TOTP Settings", "30;S");
         v.save("example").unwrap();
         let before = fs::read(&original).unwrap();
         let mut imported = Vault::open(target.clone(), Some(original.clone()), "example").unwrap();
+        assert_eq!(imported.skipped, ["Compte Steam fictif"]);
         imported.save("example").unwrap();
         assert_eq!(fs::read(original).unwrap(), before);
         let reopened = Vault::open(target, None, "example").unwrap();
