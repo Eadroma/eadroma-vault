@@ -97,6 +97,11 @@ fn type_with(bin: &str, text: &str, limit: Duration) -> Typed {
         }
     }
 }
+/// wtype stops at the first non-ASCII character in a non-UTF-8 locale yet exits 0:
+/// only plain digit codes are typed.
+fn typable(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
 fn copy_message(copied: bool) -> &'static str {
     if copied {
         "Copié · disponible pendant 15 s maximum"
@@ -265,7 +270,8 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
             // Only 2FA codes are typed: after hiding, focus may land on any window,
             // where a password would show in clear text.
             let window = message.root().and_downcast::<gtk::Window>();
-            let Some(window) = window.filter(|_| two && Path::new(WTYPE).is_file()) else {
+            let Some(window) = window.filter(|_| two && typable(&v) && Path::new(WTYPE).is_file())
+            else {
                 message.set_text(copy_message(copy(&v)));
                 return;
             };
@@ -538,6 +544,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_ascii_digits_are_typable() {
+        assert!(typable("287082"));
+        assert!(!typable(""));
+        assert!(!typable("28 7082"));
+        assert!(!typable("２８７０８２"));
+        assert!(!typable("é287082"));
+    }
     #[test]
     fn type_text_fails_without_binary() {
         assert_eq!(
