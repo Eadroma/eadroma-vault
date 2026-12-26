@@ -88,9 +88,17 @@ fn clear(panel: &gtk::Box) {
         panel.remove(&w)
     }
 }
+/// Total width of the panel, padding and border included. It does not change between
+/// screens: labels wrap or ellipsize instead of widening it.
+const PANEL_WIDTH: i32 = 408;
+/// A label that wraps to the panel width, within words too (paths have no spaces).
 fn label(text: &str) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
     l.set_wrap(true);
+    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    // A wrapping label asks for this many characters at most: it takes the width the
+    // panel gives it rather than its whole text on one line.
+    l.set_max_width_chars(1);
     l.set_xalign(0.);
     l
 }
@@ -247,6 +255,23 @@ fn skipped_notice(skipped: &[String]) -> gtk::Box {
 const EDITOR_HINT: &str = "Les champs secrets vides restent inchangés.";
 /// No confirmation is taken in the second after the last activation (double click, held Enter).
 const CONFIRM_DELAY: Duration = Duration::from_secs(1);
+/// Greys `b` for `CONFIRM_DELAY` after it appears or changes into a confirmation, so a click
+/// or a held key meant for what was there before cannot trigger it.
+fn hold(b: &gtk::Button) {
+    let focused = b.has_focus();
+    b.set_sensitive(false);
+    let weak = b.downgrade();
+    glib::timeout_add_local_once(CONFIRM_DELAY, move || {
+        let Some(b) = weak.upgrade() else {
+            return;
+        };
+        b.set_sensitive(true);
+        // If greying took the keyboard focus away, give it back unless it went elsewhere.
+        if focused && b.root().is_some_and(|r| r.focus().is_none()) {
+            b.grab_focus();
+        }
+    });
+}
 /// The confirmation expires 5 s after the first click.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 /// Whether an activation at `now` confirms the removal armed at `at`, the previous activation
@@ -415,6 +440,7 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
                 _ => {
                     armed.set(Some((now, now)));
                     b.set_label("Confirmer le retrait");
+                    hold(b);
                     notice.set_text("La clé 2FA sera effacée du coffre, historique compris.");
                     // Not confirmed in time: back to the first step, without blocking GTK.
                     let (button, state, text) = (b.downgrade(), armed.clone(), notice.downgrade());
@@ -638,7 +664,8 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let text = label(&title);
         text.set_wrap(false);
         text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        text.set_max_width_chars(28);
+        // Takes the room left in the row, without widening the panel.
+        text.set_max_width_chars(1);
         text.set_hexpand(true);
         let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         inner.append(&text);
@@ -683,7 +710,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let p = panel.clone();
         let ses = s.clone();
         let message = msg.clone();
-        panel.append(&button("Dissocier ce PC", move || {
+        let unlink = button("Dissocier ce PC", move || {
             let outcome = forget_device(|| device::request("forget", None).is_some(), &linked);
             let text = unlink_message(&outcome, &linked);
             if outcome == Unlink::Kept {
@@ -694,7 +721,9 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 list(&p, ses.clone(), two);
                 p.append(&label(&text));
             }
-        }));
+        });
+        hold(&unlink);
+        panel.append(&unlink);
     }
     filter.connect_search_changed(move |f| {
         let q = f.text().to_lowercase();
@@ -744,7 +773,8 @@ fn start(app: &gtk::Application) {
     );
     let main = gtk::Box::new(gtk::Orientation::Vertical, 13);
     main.add_css_class("glass");
-    main.set_width_request(380);
+    main.set_width_request(PANEL_WIDTH);
+    main.set_hexpand(false);
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let title = label("VAULT");
     title.add_css_class("title");

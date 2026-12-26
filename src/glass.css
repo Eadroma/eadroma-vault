@@ -9,3 +9,6 @@ entry:focus-within,passwordentry:focus-within {border-color:#fa87ca;}
 .unsupported {color:rgba(236,246,255,.6);}
 button.danger {color:#ff7a8a;}
 button.danger:hover {color:#ff9aa6;border-color:#ff7a8a;background:rgba(255,122,138,.12);}
+button:focus-visible,checkbutton:focus-visible {outline:2px solid #fa87ca;outline-offset:-2px;}
+button:disabled {color:rgba(244,246,255,.4);background:rgba(163,198,255,.05);border-color:rgba(191,225,255,.08);}
+button.danger:disabled {color:rgba(255,122,138,.45);}
