@@ -1,7 +1,7 @@
 use keepass::{
     Database, DatabaseKey,
     config::{DatabaseConfig, KdfConfig},
-    db::{Entry, History},
+    db::{Entry, History, Times},
 };
 use std::{fs, io::Write, path::PathBuf};
 use totp_rs::{Algorithm, Builder, Secret, Totp, TotpError};
@@ -65,6 +65,9 @@ pub fn remove_otp(e: &mut Entry) {
         }
         e.history = Some(history);
     }
+    // Set by hand: `track_changes` would file a history version that still holds the secret.
+    // A newer date lets a later merge keep this version without 2FA.
+    e.times.last_modification = Some(Times::now());
 }
 /// Longest accepted TOTP period: one day.
 const MAX_PERIOD: u64 = 86_400;
@@ -693,6 +696,30 @@ mod tests {
         assert!(entry_otp(&e).is_none());
         assert!(OTP_FIELDS.iter().all(|f| e.get(f).is_none()));
         assert_eq!(e.get_password(), Some("mot-de-passe-fictif"));
+    }
+    #[test]
+    fn remove_otp_updates_the_modification_date() {
+        let mut v = Vault::create(
+            tempfile::tempdir().unwrap().path().join("test.kdbx"),
+            "exemple-public",
+        )
+        .unwrap();
+        let id = {
+            let mut root = v.db.root_mut();
+            let mut e = root.add_entry();
+            e.set_protected("otp", format!("otpauth://totp/Test?secret={RFC}"));
+            e.times.last_modification = Some(Times::epoch());
+            e.id()
+        };
+        remove_otp(&mut v.db.entry_mut(id).unwrap());
+        let e = v.db.entry(id).unwrap();
+        assert!(e.times.last_modification.unwrap() > Times::epoch());
+        // No history version was filed for the removal.
+        assert!(
+            e.history
+                .as_ref()
+                .is_none_or(|h| h.get_entries().is_empty())
+        );
     }
     #[test]
     fn remove_otp_keeps_unrelated_fields() {

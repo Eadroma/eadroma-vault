@@ -3,12 +3,12 @@ mod vault;
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use vault::{Vault, code_at, entry_otp, remaining, remove_otp, seed_uri};
 use zeroize::Zeroizing;
@@ -174,6 +174,16 @@ fn skipped_notice(skipped: &[String]) -> gtk::Box {
     notice.append(&details);
     notice
 }
+const EDITOR_HINT: &str = "Les champs secrets vides restent inchangés.";
+/// No confirmation is taken in the second after the last activation (double click, held Enter).
+const CONFIRM_DELAY: Duration = Duration::from_secs(1);
+/// The confirmation expires 5 s after the first click.
+const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
+/// Whether an activation at `now` confirms the removal armed at `at`, the previous activation
+/// being at `last`.
+fn confirm_ok(at: Instant, last: Instant, now: Instant) -> bool {
+    now.duration_since(last) >= CONFIRM_DELAY && now.duration_since(at) <= CONFIRM_WINDOW
+}
 fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     clear(panel);
     let name = gtk::Entry::builder()
@@ -202,7 +212,7 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     panel.append(&user);
     panel.append(&pass);
     panel.append(&seed);
-    let msg = label("Les champs secrets vides restent inchangés.");
+    let msg = label(EDITOR_HINT);
     panel.append(&msg);
     let notice = msg.clone();
     let p = panel.clone();
@@ -258,13 +268,38 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
         remove.add_css_class("danger");
         // Kept apart from the other buttons: it deletes the 2FA secret.
         remove.set_margin_top(18);
+        // (armed at, last activation): set by the first click, which only asks for confirmation.
+        let armed = Rc::new(Cell::new(None::<(Instant, Instant)>));
         remove.connect_clicked(move |b| {
-            // First click (or Enter) only asks for confirmation.
-            if b.label().as_deref() != Some("Confirmer le retrait") {
-                b.set_label("Confirmer le retrait");
-                notice.set_text("La clé 2FA sera effacée du coffre, historique compris.");
-                return;
+            let now = Instant::now();
+            match armed.get() {
+                Some((at, last)) if confirm_ok(at, last, now) => {}
+                // Too soon (double click, held Enter): ignored, and the quiet second restarts.
+                Some((at, last)) if now.duration_since(last) < CONFIRM_DELAY => {
+                    armed.set(Some((at, now)));
+                    return;
+                }
+                _ => {
+                    armed.set(Some((now, now)));
+                    b.set_label("Confirmer le retrait");
+                    notice.set_text("La clé 2FA sera effacée du coffre, historique compris.");
+                    // Not confirmed in time: back to the first step, without blocking GTK.
+                    let (button, state, text) = (b.downgrade(), armed.clone(), notice.downgrade());
+                    glib::timeout_add_local_once(CONFIRM_WINDOW, move || {
+                        if state.get().is_some_and(|(at, _)| at == now) {
+                            state.set(None);
+                            if let Some(b) = button.upgrade() {
+                                b.set_label("Retirer la 2FA")
+                            }
+                            if let Some(t) = text.upgrade() {
+                                t.set_text(EDITOR_HINT)
+                            }
+                        }
+                    });
+                    return;
+                }
             }
+            armed.set(None);
             let mut s = session.borrow_mut();
             let (v, pw) = &mut *s;
             let Some(mut e) = v.db.entry_mut(key) else {
@@ -375,6 +410,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
     let mut items = vec![];
     // Countdown labels and their period, refreshed by a single timer below.
     let mut countdowns = vec![];
+    let mut later = vec![];
     for (i, e) in db.iter_all_entries().enumerate() {
         if let Some(b) = bin {
             let mut g = Some(e.parent().id());
@@ -390,6 +426,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 continue;
             }
         }
+        let mut unsupported_row = false;
         let step = match entry_otp(&e) {
             None if two => continue,
             Some(Ok(t)) => Some(Ok(t.step())),
@@ -480,6 +517,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 countdowns.push((count.downgrade(), step));
             }
             Some(Err(())) if two => {
+                unsupported_row = true;
                 let unsupported = gtk::Label::new(Some("Format non pris en charge"));
                 unsupported.add_css_class("unsupported");
                 inner.append(&unsupported);
@@ -492,8 +530,16 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let p = panel.clone();
         let ses = s.clone();
         row.append(&button("✎", move || editor(&p, ses.clone(), Some(i))));
-        rows.append(&row);
+        // Unreadable 2FA rows go after the valid codes, each group keeping its order.
+        if unsupported_row {
+            later.push(row.clone());
+        } else {
+            rows.append(&row);
+        }
         items.push((title.to_lowercase(), row));
+    }
+    for row in &later {
+        rows.append(row);
     }
     if items.is_empty() {
         msg.set_text("Aucune entrée · utilise ＋ pour en ajouter une")
@@ -754,6 +800,23 @@ mod tests {
         assert!(skipped_details(&many[..6]).ends_with("\net 1 autre"));
         let long = format!("{}\nsuite", "é".repeat(100));
         assert_eq!(skipped_details(&[long]), format!("{}…", "é".repeat(40)));
+    }
+    #[test]
+    fn removal_needs_a_late_enough_confirmation() {
+        let at = Instant::now();
+        let after = |ms| at + Duration::from_millis(ms);
+        // Less than 1 s: refused (double click).
+        assert!(!confirm_ok(at, at, after(0)));
+        assert!(!confirm_ok(at, at, after(999)));
+        // Between 1 and 5 s: accepted.
+        assert!(confirm_ok(at, at, after(1000)));
+        assert!(confirm_ok(at, at, after(3000)));
+        assert!(confirm_ok(at, at, after(5000)));
+        // More than 5 s: refused.
+        assert!(!confirm_ok(at, at, after(5001)));
+        // Held Enter: each repeat restarts the quiet second.
+        assert!(!confirm_ok(at, after(1500), after(2000)));
+        assert!(confirm_ok(at, after(1500), after(2500)));
     }
     #[test]
     fn only_ascii_digits_are_typable() {
