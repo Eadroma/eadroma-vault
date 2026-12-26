@@ -5,12 +5,16 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    # archlinux:base-devel 20261220.0.641360, poussée sur Docker Hub le 2026-12-22.
+    # Le digest fige l'image de base, pas les paquets : `pacman -Syu` installe
+    # toujours les versions courantes. Non vérifié : que Dependabot (github-actions)
+    # mette ce digest à jour. À renouveler à la main sinon.
+    container: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36
     timeout-minutes: 30
     steps:
       - name: Dépendances Arch
         run: pacman -Syu --noconfirm --needed git rust gtk4-layer-shell
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - run: cargo fmt --check
@@ -18,7 +22,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked --release
       - run: bash packaging/archive.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: eadroma-vault-linux-x86_64
           path: dist/*
