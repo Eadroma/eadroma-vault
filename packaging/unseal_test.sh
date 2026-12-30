@@ -44,4 +44,13 @@ helper forget
 helper forget
 [[ $code -eq 0 ]] || fail "forget sans copie : succès attendu"
 
-echo "eadroma-unseal : 5 cas OK"
+# 6. Lien symbolique cassé : vu comme absent par « open », retiré par « forget ».
+rm -f "$work/calls"
+printf '#!/bin/sh\necho appel >>"%s/calls"\n' "$work" >"$work/bin/systemd-creds"
+ln -s "$work/nulle-part" "$work/sealed/vault-1000"
+helper open
+[[ $code -eq 66 && ! -e "$work/calls" ]] || fail "lien cassé : code 66 attendu, reçu $code"
+helper forget
+[[ $code -eq 0 && ! -L "$work/sealed/vault-1000" ]] || fail "lien cassé : « forget » doit le retirer"
+
+echo "eadroma-unseal : 6 cas OK"

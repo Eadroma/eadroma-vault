@@ -37,9 +37,11 @@ fn run(command: &mut Command, secret: Option<&str>) -> Result<Zeroizing<String>,
         stdin.write_all(value.as_bytes()).map_err(other)?;
     }
     let output = child.wait_with_output().map_err(other)?;
+    // Possibly the secret: wiped on every path, invalid UTF-8 and failures included.
+    let stdout = Zeroizing::new(output.stdout);
     match output.status.code() {
-        Some(0) => String::from_utf8(output.stdout)
-            .map(Zeroizing::new)
+        Some(0) => std::str::from_utf8(&stdout)
+            .map(|text| Zeroizing::new(text.to_owned()))
             .map_err(|_| Failure::Other),
         Some(NO_COPY) => Err(Failure::NoCopy),
         _ => Err(Failure::Other),
