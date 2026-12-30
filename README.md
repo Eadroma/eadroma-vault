@@ -91,6 +91,6 @@ La CI vérifie le code, exécute notamment le vecteur TOTP de la RFC 6238 et les
 
 ## Contribuer
 
-Chaque PR a dans sa description une section `## Changelog` : 1 ou 2 phrases en français (300 caractères au plus) sur ce qui change à l’usage, ou « Aucun changement visible ». Sinon, le contrôle `changelog` échoue. Il exécute le script de la branche de base, pas celui de la PR ; le fichier `changelog.yml`, lui, est lu dans la PR : relisez toute modification de ce fichier.
+Chaque PR a dans sa description une section `## Changelog` : 1 ou 2 phrases en français (300 caractères au plus) sur ce qui change à l’usage, ou « Aucun changement visible ». Sinon, le contrôle `changelog` échoue. Les PR ouvertes par Dependabot en sont exemptées : le contrôle y réussit sans section. Pour les autres, il exécute le script de la branche de base, pas celui de la PR ; le fichier `changelog.yml`, lui, est lu dans la PR : relisez toute modification de ce fichier.
 
 La CI passe aussi shellcheck et actionlint. La mise à jour d’actionlint est manuelle, car Dependabot ne la voit pas : changez ensemble `VERSION` et `SHA256` dans `ci.yml`, avec la somme publiée dans la release.
