@@ -11,7 +11,7 @@ Un panneau GTK 4 en Rust pour retrouver un compte et copier son code temporaire 
 Le binaire x86-64 vise Arch Linux à jour. Installez les bibliothèques nécessaires et téléchargez les deux fichiers de la [dernière release](https://github.com/Eadroma/eadroma-vault/releases/latest) dans un même dossier.
 
 ```bash
-sudo pacman -S --needed gtk4 gtk4-layer-shell wtype
+sudo pacman -S --needed gtk4 gtk4-layer-shell
 sha256sum -c SHA256SUMS
 tar -xzf eadroma-vault-linux-x86_64.tar.gz
 cd eadroma-vault-linux-x86_64
@@ -26,7 +26,7 @@ Le script installe un binaire et une entrée de menu dans votre dossier personne
 | Action | Résultat |
 | --- | --- |
 | Codes 2FA | Filtre les comptes dotés d’une 2FA : champ `otp`, champs KeePass 2 `TimeOtp-*` (secret Base32, UTF-8, Hex ou Base64, longueur, période, HMAC-SHA-1, -256 ou -512) ou ancien format KeePassXC `TOTP Seed` et `TOTP Settings` |
-| Clic sur un code 2FA | Masque le panneau et tape le code actuel avec `wtype` dans la fenêtre qui reprend le focus. Vérifiez qu’il s’agit du bon champ. Sans `/usr/bin/wtype`, en cas d’échec ou pour un code qui n’est pas fait uniquement de chiffres, copie le code. Si `wtype` ne répond pas en 3 s, il est arrêté et rien n’est copié |
+| Clic sur un code 2FA | Copie le code actuel, effacé du presse-papiers après 15 s s’il y est encore. Le panneau reste ouvert et affiche « Copié » ou « Copie impossible » |
 | Clic sur un mot de passe | Copie le mot de passe, sans saisie : après le masquage, le focus pourrait aller à une autre fenêtre |
 | ＋ ou ✎ | Crée ou modifie une entrée. Accepte une clé Base32 ou une URI `otpauth://totp/`. Les champs mot de passe et clé 2FA sont vidés après « Enregistrer », que l’enregistrement réussisse ou non, et après « Annuler » |
 | Clic extérieur, Masquer ou Échap | Conserve la session en mémoire. Relancez le programme pour rouvrir le panneau |
