@@ -502,6 +502,11 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
                     }
                 ),
             );
+        } else {
+            glib::g_warning!(
+                "eadroma-vault",
+                "editor without a window: the removal stays armed when the focus is lost"
+            );
         }
         remove.connect_clicked(move |b| {
             let now = Instant::now();
