@@ -88,9 +88,17 @@ fn clear(panel: &gtk::Box) {
         panel.remove(&w)
     }
 }
+/// Total width of the panel, padding and border included. It does not change between
+/// screens: labels wrap or ellipsize instead of widening it.
+const PANEL_WIDTH: i32 = 408;
+/// A label that wraps to the panel width, within words too (paths have no spaces).
 fn label(text: &str) -> gtk::Label {
     let l = gtk::Label::new(Some(text));
     l.set_wrap(true);
+    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    // A wrapping label asks for this many characters at most: it takes the width the
+    // panel gives it rather than its whole text on one line.
+    l.set_max_width_chars(1);
     l.set_xalign(0.);
     l
 }
@@ -245,14 +253,124 @@ fn skipped_notice(skipped: &[String]) -> gtk::Box {
     notice
 }
 const EDITOR_HINT: &str = "Les champs secrets vides restent inchangés.";
-/// No confirmation is taken in the second after the last activation (double click, held Enter).
+/// No confirmation is taken in the second after arming (double click, held Enter).
 const CONFIRM_DELAY: Duration = Duration::from_secs(1);
-/// The confirmation expires 5 s after the first click.
+thread_local! {
+    /// Activation keys (Enter, Space) held down in the panel, one bit each.
+    static HELD: Cell<u8> = const { Cell::new(0) };
+}
+/// Bit of an activation key in `HELD`, or 0 for other keys.
+fn activation_bit(key: gdk::Key) -> u8 {
+    match key {
+        gdk::Key::Return | gdk::Key::ISO_Enter => 1,
+        gdk::Key::KP_Enter => 2,
+        gdk::Key::space | gdk::Key::KP_Space => 4,
+        _ => 0,
+    }
+}
+/// `HELD` after a press or a release of `key`. Repeats are presses too.
+fn held_after(held: u8, key: gdk::Key, pressed: bool) -> u8 {
+    if pressed {
+        held | activation_bit(key)
+    } else {
+        held & !activation_bit(key)
+    }
+}
+/// Greys `b` for `CONFIRM_DELAY` after it appears or changes into a confirmation, then
+/// until Enter and Space are released, so a click or a held key meant for what was there
+/// before cannot trigger it. `back` runs when it is enabled again.
+fn hold(b: &gtk::Button, back: impl FnOnce() + 'static) {
+    let focused = b.has_focus();
+    b.set_sensitive(false);
+    let weak = b.downgrade();
+    let enable = move || {
+        let Some(b) = weak.upgrade() else {
+            return;
+        };
+        b.set_sensitive(true);
+        back();
+        // If greying took the keyboard focus away, give it back unless it went elsewhere.
+        if focused && b.root().is_some_and(|r| r.focus().is_none()) {
+            b.grab_focus();
+        }
+    };
+    let weak = b.downgrade();
+    glib::timeout_add_local_once(CONFIRM_DELAY, move || {
+        if HELD.get() == 0 {
+            return enable();
+        }
+        let Some(window) = weak
+            .upgrade()
+            .and_then(|b| b.root())
+            .and_downcast::<gtk::Window>()
+        else {
+            return;
+        };
+        // A key still down: wait for its release on the window, which gets it wherever
+        // the focus is.
+        let released = gtk::EventControllerKey::new();
+        released.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let enable = Cell::new(Some(enable));
+        released.connect_key_released(move |c, key, _, _| {
+            // Computed here: the controller that updates `HELD` may run after this one.
+            if held_after(HELD.get(), key, false) != 0 {
+                return;
+            }
+            if let Some(w) = c.widget() {
+                w.remove_controller(c);
+            }
+            if let Some(f) = enable.take() {
+                f()
+            }
+        });
+        window.add_controller(released);
+    });
+}
+/// The confirmation expires 5 s after the button is enabled again.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(5);
-/// Whether an activation at `now` confirms the removal armed at `at`, the previous activation
-/// being at `last`.
+/// Whether an activation at `now` confirms: the button was enabled again at `at`, and armed
+/// at `last`.
 fn confirm_ok(at: Instant, last: Instant, now: Instant) -> bool {
     now.duration_since(last) >= CONFIRM_DELAY && now.duration_since(at) <= CONFIRM_WINDOW
+}
+/// State of a two-step button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Confirm {
+    Idle,
+    /// Armed at this instant, greyed until `hold` enables it again.
+    Greyed(Instant),
+    /// Armed at `armed`, enabled again at `since`: the next activation confirms.
+    Ready {
+        armed: Instant,
+        since: Instant,
+    },
+}
+/// What an activation of a two-step button does.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// First step: asks for confirmation.
+    Arm,
+    /// Greyed: GTK delivers nothing, so this is only a guard.
+    Wait,
+    /// Confirmed.
+    Go,
+}
+/// Decision for an activation at `now`, with the new state.
+fn confirm_step(state: Confirm, now: Instant) -> (Step, Confirm) {
+    match state {
+        Confirm::Ready { armed, since } if confirm_ok(since, armed, now) => {
+            (Step::Go, Confirm::Idle)
+        }
+        Confirm::Greyed(_) => (Step::Wait, state),
+        _ => (Step::Arm, Confirm::Greyed(now)),
+    }
+}
+/// The button is enabled again at `now`: the window to confirm starts.
+fn confirm_back(state: Confirm, now: Instant) -> Confirm {
+    match state {
+        Confirm::Greyed(armed) => Confirm::Ready { armed, since: now },
+        other => other,
+    }
 }
 /// Marker of a PC linked to the TPM copy of the master password.
 fn linked_path() -> PathBuf {
@@ -401,38 +519,39 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
         remove.add_css_class("danger");
         // Kept apart from the other buttons: it deletes the 2FA secret.
         remove.set_margin_top(18);
-        // (armed at, last activation): set by the first click, which only asks for confirmation.
-        let armed = Rc::new(Cell::new(None::<(Instant, Instant)>));
+        // Set by the first click, which only asks for confirmation.
+        let armed = Rc::new(Cell::new(Confirm::Idle));
         remove.connect_clicked(move |b| {
             let now = Instant::now();
-            match armed.get() {
-                Some((at, last)) if confirm_ok(at, last, now) => {}
-                // Too soon (double click, held Enter): ignored, and the quiet second restarts.
-                Some((at, last)) if now.duration_since(last) < CONFIRM_DELAY => {
-                    armed.set(Some((at, now)));
-                    return;
-                }
-                _ => {
-                    armed.set(Some((now, now)));
+            let (step, next) = confirm_step(armed.get(), now);
+            armed.set(next);
+            match step {
+                Step::Go => {}
+                Step::Wait => return,
+                Step::Arm => {
                     b.set_label("Confirmer le retrait");
                     notice.set_text("La clé 2FA sera effacée du coffre, historique compris.");
-                    // Not confirmed in time: back to the first step, without blocking GTK.
                     let (button, state, text) = (b.downgrade(), armed.clone(), notice.downgrade());
-                    glib::timeout_add_local_once(CONFIRM_WINDOW, move || {
-                        if state.get().is_some_and(|(at, _)| at == now) {
-                            state.set(None);
-                            if let Some(b) = button.upgrade() {
-                                b.set_label("Retirer la 2FA")
+                    hold(b, move || {
+                        let since = Instant::now();
+                        state.set(confirm_back(state.get(), since));
+                        // Not confirmed in time: back to the first step, without blocking GTK.
+                        glib::timeout_add_local_once(CONFIRM_WINDOW, move || {
+                            if matches!(state.get(), Confirm::Ready { since: s, .. } if s == since)
+                            {
+                                state.set(Confirm::Idle);
+                                if let Some(b) = button.upgrade() {
+                                    b.set_label("Retirer la 2FA")
+                                }
+                                if let Some(t) = text.upgrade() {
+                                    t.set_text(EDITOR_HINT)
+                                }
                             }
-                            if let Some(t) = text.upgrade() {
-                                t.set_text(EDITOR_HINT)
-                            }
-                        }
+                        });
                     });
                     return;
                 }
             }
-            armed.set(None);
             let mut s = session.borrow_mut();
             let (v, pw) = &mut *s;
             let Some(mut e) = v.db.entry_mut(key) else {
@@ -638,7 +757,8 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let text = label(&title);
         text.set_wrap(false);
         text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        text.set_max_width_chars(28);
+        // Takes the room left in the row, without widening the panel.
+        text.set_max_width_chars(1);
         text.set_hexpand(true);
         let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         inner.append(&text);
@@ -683,7 +803,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let p = panel.clone();
         let ses = s.clone();
         let message = msg.clone();
-        panel.append(&button("Dissocier ce PC", move || {
+        let unlink = button("Dissocier ce PC", move || {
             let outcome = forget_device(|| device::request("forget", None).is_some(), &linked);
             let text = unlink_message(&outcome, &linked);
             if outcome == Unlink::Kept {
@@ -694,7 +814,10 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 list(&p, ses.clone(), two);
                 p.append(&label(&text));
             }
-        }));
+        });
+        // Single step: Polkit asks for the confirmation.
+        hold(&unlink, || {});
+        panel.append(&unlink);
     }
     filter.connect_search_changed(move |f| {
         let q = f.text().to_lowercase();
@@ -744,7 +867,8 @@ fn start(app: &gtk::Application) {
     );
     let main = gtk::Box::new(gtk::Orientation::Vertical, 13);
     main.add_css_class("glass");
-    main.set_width_request(380);
+    main.set_width_request(PANEL_WIDTH);
+    main.set_hexpand(false);
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let title = label("VAULT");
     title.add_css_class("title");
@@ -905,10 +1029,12 @@ fn start(app: &gtk::Application) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let t = touch.clone();
-    keys.connect_key_pressed(move |_, _, _, _| {
+    keys.connect_key_pressed(move |_, key, _, _| {
+        HELD.set(held_after(HELD.get(), key, true));
         t();
         glib::Propagation::Proceed
     });
+    keys.connect_key_released(|_, key, _, _| HELD.set(held_after(HELD.get(), key, false)));
     // A modifier alone (Shift, Ctrl…) only changes the modifier state.
     let t = touch.clone();
     keys.connect_modifiers(move |_, _| {
@@ -939,7 +1065,13 @@ fn start(app: &gtk::Application) {
     motion.connect_motion(move |_, _, _| t());
     main.add_controller(motion);
     // Showing the panel again (relaunch, `present()`) is an action too.
-    win.connect_visible_notify(move |_| touch());
+    win.connect_visible_notify(move |w| {
+        // Hidden with a key down: its release goes to another window.
+        if !w.is_visible() {
+            HELD.set(0);
+        }
+        touch()
+    });
     // A single check for the whole process; quitting goes through `a.quit()` like Verrouiller.
     let a = app.downgrade();
     let w = win.downgrade();
@@ -1027,6 +1159,91 @@ mod tests {
         assert!(skipped_details(&many[..6]).ends_with("\net 1 autre"));
         let long = format!("{}\nsuite", "é".repeat(100));
         assert_eq!(skipped_details(&[long]), format!("{}…", "é".repeat(40)));
+    }
+    #[test]
+    fn held_enter_does_not_confirm() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // Enter pressed at 0 and held 3 s, one repeat every 30 ms.
+        let (step, mut state) = confirm_step(Confirm::Idle, at(0));
+        assert_eq!(step, Step::Arm);
+        // `hold` keeps the button greyed while the key is down: even a repeat that would
+        // reach it changes nothing.
+        for ms in (30..3000).step_by(30) {
+            let (step, next) = confirm_step(state, at(ms));
+            assert_eq!(step, Step::Wait, "{ms} ms");
+            state = next;
+        }
+        assert_eq!(state, Confirm::Greyed(at(0)));
+        // Released at 3000: enabled again, and the next press confirms.
+        let state = confirm_back(state, at(3000));
+        assert_eq!(confirm_step(state, at(3050)), (Step::Go, Confirm::Idle));
+    }
+    #[test]
+    fn an_enabled_button_confirms_on_the_first_activation() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let (_, greyed) = confirm_step(Confirm::Idle, at(0));
+        // Enter released at once: enabled after the greyed second.
+        let ready = confirm_back(greyed, at(1000));
+        assert_eq!(confirm_step(ready, at(1000)).0, Step::Go);
+        assert_eq!(confirm_step(ready, at(1200)).0, Step::Go);
+        // The 5 s window starts when the button is enabled again.
+        assert_eq!(confirm_step(ready, at(6000)).0, Step::Go);
+        assert_eq!(
+            confirm_step(ready, at(6001)),
+            (Step::Arm, Confirm::Greyed(at(6001)))
+        );
+        // Only a greyed state becomes ready.
+        assert_eq!(confirm_back(Confirm::Idle, at(1000)), Confirm::Idle);
+        assert_eq!(confirm_back(ready, at(2000)), ready);
+    }
+    #[test]
+    fn enter_held_past_the_window_neither_confirms_nor_rearms() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let (_, mut state) = confirm_step(Confirm::Idle, at(0));
+        // Held 6 s: the window only starts once the button is enabled again.
+        for ms in (30..=6000).step_by(30) {
+            let (step, next) = confirm_step(state, at(ms));
+            assert_eq!(step, Step::Wait, "{ms} ms");
+            state = next;
+        }
+        assert_eq!(state, Confirm::Greyed(at(0)));
+        let ready = confirm_back(state, at(6000));
+        assert_eq!(confirm_step(ready, at(11_000)).0, Step::Go);
+    }
+    #[test]
+    fn mouse_clicks_at_one_and_a_half_then_two_point_six_seconds() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // First click at 0 arms; nothing held, so the button is enabled at 1 s.
+        let (_, greyed) = confirm_step(Confirm::Idle, at(0));
+        let ready = confirm_back(greyed, at(1000));
+        // The first click on the enabled button confirms.
+        let (step, state) = confirm_step(ready, at(1500));
+        assert_eq!((step, state), (Step::Go, Confirm::Idle));
+        // Another click, on a button back to its first step, only arms again.
+        assert_eq!(confirm_step(state, at(2600)).0, Step::Arm);
+    }
+    #[test]
+    fn held_keys_follow_presses_and_releases() {
+        let held = held_after(0, gdk::Key::Return, true);
+        let held = held_after(held, gdk::Key::Return, true);
+        let held = held_after(held, gdk::Key::space, true);
+        assert_ne!(held_after(held, gdk::Key::Return, false), 0);
+        let held = held_after(held, gdk::Key::Return, false);
+        assert_eq!(held_after(held, gdk::Key::space, false), 0);
+        assert_eq!(held_after(0, gdk::Key::Tab, true), 0);
+        assert_eq!(held_after(held, gdk::Key::Tab, false), held);
+    }
+    #[test]
+    fn only_enter_and_space_are_activation_keys() {
+        assert_ne!(activation_bit(gdk::Key::Return), 0);
+        assert_ne!(activation_bit(gdk::Key::KP_Enter), 0);
+        assert_ne!(activation_bit(gdk::Key::space), 0);
+        assert_eq!(activation_bit(gdk::Key::Tab), 0);
+        assert_eq!(activation_bit(gdk::Key::Escape), 0);
     }
     #[test]
     fn removal_needs_a_late_enough_confirmation() {
