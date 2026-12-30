@@ -62,6 +62,8 @@ Cochez **Associer ce PC** et ouvrez le coffre avec le mot de passe maître une f
 
 Pour révoquer l’association, utilisez **Dissocier ce PC** dans le panneau ouvert. Sans le panneau, fermez le coffre puis lancez cette commande. Dans les deux cas, le fichier `device-linked` n’est retiré que si l’effacement réussit.
 
+Si la copie scellée a disparu, **Déverrouiller avec mon empreinte** le signale et affiche **Dissocier ce PC** sur l’écran de déverrouillage, avec la même confirmation Polkit. Après une mise à jour depuis une version antérieure, relancez `sudo bash biometric.sh` : l’ancien composant privilégié ne distingue pas ce cas et le panneau garde alors le message général.
+
 ```bash
 pkexec /usr/local/libexec/eadroma-unseal forget && rm -f ~/.local/share/eadroma-vault/device-linked
 ```

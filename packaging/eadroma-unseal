@@ -15,7 +15,11 @@ case "$1" in
     test -s "$tmp"
     mv -fT "$tmp" "$dir/$name"
     ;;
-  open) exec systemd-creds decrypt --name="$name" "$dir/$name" - ;;
+  open)
+    # 66 (EX_NOINPUT): no sealed copy, NO_COPY in src/device.rs. pkexec keeps 126 and 127.
+    [[ -e "$dir/$name" ]] || exit 66
+    exec systemd-creds decrypt --name="$name" "$dir/$name" -
+    ;;
   forget) rm -f -- "$dir/$name" ;;
   *) exit 1 ;;
 esac
