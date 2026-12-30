@@ -91,7 +91,7 @@ La CI vérifie le code, exécute notamment le vecteur TOTP de la RFC 6238 et les
 
 ## Contribuer
 
-Chaque PR a dans sa description une section `## Changelog` : 1 ou 2 phrases en français (300 caractères au plus) sur ce qui change à l’usage, ou « Aucun changement visible ». Sinon, le contrôle `changelog` échoue. Il exécute le script de la branche de base, pas celui de la PR ; le fichier `changelog.yml`, lui, est lu dans la PR : relisez toute modification de ce fichier.
+Chaque PR a dans sa description une section `## Changelog` : 1 ou 2 phrases en français (300 caractères au plus) sur ce qui change à l’usage, ou « Aucun changement visible ». Sinon, le contrôle `changelog` échoue. Les PR ouvertes par Dependabot en sont exemptées : le contrôle y réussit sans section. Pour les autres, il exécute le script de la branche de base, pas celui de la PR ; le fichier `changelog.yml`, lui, est lu dans la PR : relisez toute modification de ce fichier.
 
 Après la fusion, le workflow `changelog-update.yml` ajoute cette phrase à [CHANGELOG.md](CHANGELOG.md), sous « Ajouté » (`feat`), « Corrigé » (`fix`) ou « Modifié » (autre type de titre). Ne modifiez pas ce fichier dans une PR.
 
