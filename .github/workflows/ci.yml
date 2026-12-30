@@ -21,7 +21,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
-      - run: shellcheck packaging/*.sh
+      - run: shellcheck packaging/*.sh packaging/eadroma-unseal
       - run: bash packaging/install_test.sh
       - run: bash packaging/unseal_test.sh
       - run: bash packaging/archive.sh

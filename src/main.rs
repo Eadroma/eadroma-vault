@@ -358,8 +358,9 @@ fn unlink_message(outcome: &Unlink, linked: &Path) -> String {
 fn open_error(failure: &device::Failure) -> &'static str {
     match failure {
         device::Failure::NoCopy => {
-            "Copie scellée absente de ce PC · déverrouille avec le mot de passe maître. \
-             « Dissocier ce PC » retire l’association, devenue inutile."
+            "Empreinte indisponible : la clé de ce PC est introuvable.\n\
+             Déverrouille avec ton mot de passe maître. \
+             « Dissocier ce PC » retire l’ancienne association."
         }
         device::Failure::Other => "Authentification annulée ou clé indisponible",
     }
@@ -946,31 +947,31 @@ fn start(app: &gtk::Application) {
         // Shown only when the sealed copy is missing.
         let unlink = gtk::Button::with_label("Dissocier ce PC");
         unlink.set_visible(false);
-        let (n, u) = (note.clone(), unlink.clone());
-        let fingerprint = button(
-            "Déverrouiller avec mon empreinte",
-            move || match device::request("open", None) {
-                Ok(value) => {
-                    supplied.replace(Some(value));
-                    b.emit_clicked()
+        let (n, u, field) = (note.clone(), unlink.clone(), password.clone());
+        let fingerprint = gtk::Button::with_label("Déverrouiller avec mon empreinte");
+        fingerprint.connect_clicked(move |f| match device::request("open", None) {
+            Ok(value) => {
+                supplied.replace(Some(value));
+                b.emit_clicked()
+            }
+            Err(e) => {
+                n.set_text(open_error(&e));
+                if e == device::Failure::NoCopy {
+                    // It cannot work any more: the master password is the way in.
+                    f.set_visible(false);
+                    field.grab_focus();
+                    u.set_visible(true);
+                    hold(&u, || {});
                 }
-                Err(e) => {
-                    n.set_text(open_error(&e));
-                    if e == device::Failure::NoCopy && !u.is_visible() {
-                        u.set_visible(true);
-                        hold(&u, || {});
-                    }
-                }
-            },
-        );
-        let (n, f) = (note.clone(), fingerprint.clone());
+            }
+        });
+        let n = note.clone();
         unlink.connect_clicked(move |b| {
             // Same path as in the open vault: Polkit asks for the confirmation.
             let linked = linked_path();
             let outcome = forget_device(|| device::request("forget", None).is_ok(), &linked);
             n.set_text(&unlink_message(&outcome, &linked));
             if outcome != Unlink::Kept {
-                f.set_visible(false);
                 b.set_visible(false);
             }
         });
@@ -1363,7 +1364,7 @@ mod tests {
     #[test]
     fn missing_sealed_copy_names_the_cause_and_the_way_out() {
         let text = open_error(&device::Failure::NoCopy);
-        assert!(text.contains("Copie scellée absente"));
+        assert!(text.contains("la clé de ce PC est introuvable"));
         assert!(text.contains("mot de passe maître") && text.contains("« Dissocier ce PC »"));
         // Cancelled or unusable key: nothing says the copy is gone.
         assert!(!open_error(&device::Failure::Other).contains("Dissocier"));
