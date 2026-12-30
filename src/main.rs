@@ -4,7 +4,6 @@ use gtk::{gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, RefCell},
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
@@ -79,7 +78,7 @@ fn locked(stdout: &[u8]) -> bool {
     stdout.strip_suffix(b"\n").unwrap_or(stdout) == b"true"
 }
 /// The only way to hide the panel: outside click, Masquer, Escape, focus loss without
-/// layer shell, and before typing a code. The idle clock restarts on the short limit.
+/// layer shell. The idle clock restarts on the short limit.
 fn hide(w: &impl IsA<gtk::Widget>) {
     w.set_visible(false)
 }
@@ -132,53 +131,6 @@ fn copy(text: &str) -> bool {
         }
     });
     true
-}
-const WTYPE: &str = "/usr/bin/wtype";
-const WTYPE_LIMIT: Duration = Duration::from_secs(3);
-#[derive(Debug, PartialEq)]
-enum Typed {
-    Done,
-    Failed,
-    /// Killed after the time limit: part of the value may have been typed.
-    Blocked,
-}
-/// Types `text` into the focused window through `wtype -`; the value only goes through stdin.
-fn type_text(text: &str) -> Typed {
-    type_with(WTYPE, text, WTYPE_LIMIT)
-}
-fn type_with(bin: &str, text: &str, limit: Duration) -> Typed {
-    let Ok(mut child) = Command::new(bin)
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return Typed::Failed;
-    };
-    // Dropping stdin closes it, so `wtype -` stops reading before `wait`.
-    let written = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() && written => return Typed::Done,
-            Ok(Some(_)) => return Typed::Failed,
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Typed::Blocked;
-            }
-        }
-    }
-}
-/// wtype stops at the first non-ASCII character in a non-UTF-8 locale yet exits 0:
-/// only plain digit codes are typed.
-fn typable(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 fn copy_message(copied: bool) -> &'static str {
     if copied {
@@ -651,7 +603,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         .build();
     panel.append(&sc);
     let msg = label(if two {
-        "Un clic pour saisir le code · sinon copie effacée après 15 s"
+        "Un clic pour copier le code · effacement après 15 s"
     } else {
         "Un clic pour copier · effacement après 15 s"
     });
@@ -722,37 +674,9 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
                 message.set_text("Secret absent ou format non pris en charge");
                 return;
             };
-            // Only 2FA codes are typed: after hiding, focus may land on any window,
-            // where a password would show in clear text.
-            let window = message.root().and_downcast::<gtk::Window>();
-            let Some(window) = window.filter(|_| two && typable(&v) && Path::new(WTYPE).is_file())
-            else {
-                message.set_text(&format!("{}{}", note(next), copy_message(copy(&v))));
-                return;
-            };
-            // Hiding the panel gives keyboard focus back to the previous window before typing.
-            hide(&window);
-            let message = message.clone();
-            glib::timeout_add_local_once(Duration::from_millis(150), move || {
-                // Shown again meanwhile: wtype would type into the panel itself.
-                if window.is_visible() {
-                    message.set_text(&format!("{}{}", note(next), copy_message(copy(&v))));
-                    return;
-                }
-                glib::spawn_future_local(async move {
-                    let typed = gio::spawn_blocking(move || (type_text(&v), v)).await;
-                    let text = match typed {
-                        Ok((Typed::Done, _)) => "Saisi dans la fenêtre précédente",
-                        Ok((Typed::Failed, v)) if copy(&v) => {
-                            "Saisie impossible · copié pour 15 s maximum"
-                        }
-                        Ok((Typed::Failed, _)) => "Saisie et copie impossibles",
-                        // A blocked wtype may have typed part of the code: no copy.
-                        Ok((Typed::Blocked, _)) | Err(_) => "Saisie impossible",
-                    };
-                    message.set_text(&format!("{}{text}", note(next)));
-                });
-            });
+            // Copied while the panel keeps keyboard focus: Wayland ignores a selection
+            // set by a client without it.
+            message.set_text(&format!("{}{}", note(next), copy_message(copy(&v))));
         });
         let text = label(&title);
         text.set_wrap(false);
@@ -1392,42 +1316,15 @@ mod tests {
         assert_eq!(text, "Clé TOTP invalide · la clé saisie a été effacée");
     }
     #[test]
-    fn only_ascii_digits_are_typable() {
-        assert!(typable("287082"));
-        assert!(!typable(""));
-        assert!(!typable("28 7082"));
-        assert!(!typable("２８７０８２"));
-        assert!(!typable("é287082"));
-    }
-    #[test]
-    fn type_text_fails_without_binary() {
+    fn copied_only_when_the_copy_worked() {
         assert_eq!(
-            type_with("/nonexistent/eadroma-vault/wtype", "287082", WTYPE_LIMIT),
-            Typed::Failed
+            copy_message(true),
+            "Copié · disponible pendant 15 s maximum"
         );
-    }
-    #[test]
-    fn type_text_closes_stdin() {
+        assert_eq!(copy_message(false), "Copie impossible");
         assert_eq!(
-            type_with("/usr/bin/cat", "287082", WTYPE_LIMIT),
-            Typed::Done
+            format!("{}{}", note(true), copy_message(true)),
+            "Code suivant · Copié · disponible pendant 15 s maximum"
         );
-    }
-    #[test]
-    fn type_text_fails_on_exit_status() {
-        // `sh -` reads the whole input, then exits 3: only the status reports the failure.
-        assert_eq!(type_with("/bin/sh", "exit 3", WTYPE_LIMIT), Typed::Failed);
-    }
-    #[test]
-    fn type_text_kills_blocked_binary() {
-        // `sh -` runs its stdin once closed: a stand-in for a wtype that never returns.
-        let start = std::time::Instant::now();
-        let limit = Duration::from_millis(300);
-        assert_eq!(
-            type_with("/bin/sh", "exec /usr/bin/sleep 30", limit),
-            Typed::Blocked
-        );
-        let elapsed = start.elapsed();
-        assert!(elapsed >= limit && elapsed < Duration::from_secs(5));
     }
 }
