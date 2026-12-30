@@ -86,6 +86,9 @@ fn clear(panel: &gtk::Box) {
     while let Some(w) = panel.first_child() {
         panel.remove(&w)
     }
+    // Removing the focused widget can lose the release of the key that led here (Enter to
+    // unlock). A key still down sets its bit again when it repeats.
+    HELD.set(0);
 }
 /// Total width of the panel, padding and border included. It does not change between
 /// screens: labels wrap or ellipsize instead of widening it.
@@ -207,6 +210,8 @@ fn skipped_notice(skipped: &[String]) -> gtk::Box {
 const EDITOR_HINT: &str = "Les champs secrets vides restent inchangés.";
 /// No confirmation is taken in the second after arming (double click, held Enter).
 const CONFIRM_DELAY: Duration = Duration::from_secs(1);
+/// How often `hold` looks at `HELD` once `CONFIRM_DELAY` is over and a key is still down.
+const HELD_CHECK: Duration = Duration::from_millis(50);
 thread_local! {
     /// Activation keys (Enter, Space) held down in the panel, one bit each.
     static HELD: Cell<u8> = const { Cell::new(0) };
@@ -246,36 +251,22 @@ fn hold(b: &gtk::Button, back: impl FnOnce() + 'static) {
             b.grab_focus();
         }
     };
-    let weak = b.downgrade();
     glib::timeout_add_local_once(CONFIRM_DELAY, move || {
         if HELD.get() == 0 {
             return enable();
         }
-        let Some(window) = weak
-            .upgrade()
-            .and_then(|b| b.root())
-            .and_downcast::<gtk::Window>()
-        else {
-            return;
-        };
-        // A key still down: wait for its release on the window, which gets it wherever
-        // the focus is.
-        let released = gtk::EventControllerKey::new();
-        released.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let enable = Cell::new(Some(enable));
-        released.connect_key_released(move |c, key, _, _| {
-            // Computed here: the controller that updates `HELD` may run after this one.
-            if held_after(HELD.get(), key, false) != 0 {
-                return;
-            }
-            if let Some(w) = c.widget() {
-                w.remove_controller(c);
+        // A key still down: wait for `HELD` to clear. Watching it rather than the release
+        // also covers a focus loss, after which the release never comes.
+        let mut enable = Some(enable);
+        glib::timeout_add_local(HELD_CHECK, move || {
+            if HELD.get() != 0 {
+                return glib::ControlFlow::Continue;
             }
             if let Some(f) = enable.take() {
                 f()
             }
+            glib::ControlFlow::Break
         });
-        window.add_controller(released);
     });
 }
 /// The confirmation expires 5 s after the button is enabled again.
@@ -988,6 +979,13 @@ fn start(app: &gtk::Application) {
     let t = touch.clone();
     motion.connect_motion(move |_, _, _| t());
     main.add_controller(motion);
+    // Focus lost with a key down, in both modes: its release goes to another window. Not a
+    // focus controller: it would also fire when a greyed button loses the focus.
+    win.connect_is_active_notify(|w| {
+        if !w.is_active() {
+            HELD.set(0);
+        }
+    });
     // Showing the panel again (relaunch, `present()`) is an action too.
     win.connect_visible_notify(move |w| {
         // Hidden with a key down: its release goes to another window.
@@ -1160,6 +1158,25 @@ mod tests {
         assert_eq!(held_after(held, gdk::Key::space, false), 0);
         assert_eq!(held_after(0, gdk::Key::Tab, true), 0);
         assert_eq!(held_after(held, gdk::Key::Tab, false), held);
+    }
+    #[test]
+    fn releasing_return_keeps_keypad_enter_held() {
+        let kp = held_after(0, gdk::Key::KP_Enter, true);
+        assert_eq!(kp, activation_bit(gdk::Key::KP_Enter));
+        assert_eq!(held_after(kp, gdk::Key::Return, false), kp);
+        let both = held_after(kp, gdk::Key::Return, true);
+        assert_eq!(held_after(both, gdk::Key::Return, false), kp);
+        assert_eq!(held_after(kp, gdk::Key::KP_Enter, false), 0);
+    }
+    #[test]
+    fn keypad_enter_and_return_have_their_own_bits() {
+        let (kp, enter) = (
+            activation_bit(gdk::Key::KP_Enter),
+            activation_bit(gdk::Key::Return),
+        );
+        assert_ne!(kp, 0);
+        assert_ne!(enter, 0);
+        assert_eq!(kp & enter, 0);
     }
     #[test]
     fn only_enter_and_space_are_activation_keys() {
