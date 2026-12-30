@@ -464,6 +464,35 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
         remove.set_margin_top(18);
         // Set by the first click, which only asks for confirmation.
         let armed = Rc::new(Cell::new(Confirm::Idle));
+        // Back to the first step.
+        let disarm: Rc<dyn Fn(&gtk::Button)> = {
+            let (state, text) = (armed.clone(), notice.downgrade());
+            Rc::new(move |b| {
+                state.set(Confirm::Idle);
+                b.set_label("Retirer la 2FA");
+                if let Some(t) = text.upgrade() {
+                    t.set_text(EDITOR_HINT)
+                }
+            })
+        };
+        // Focus lost: a key held until it comes back may repeat there (X11), so it must find
+        // nothing to confirm. Watching `remove` drops the handler with the button.
+        if let Some(window) = panel.root().and_downcast::<gtk::Window>() {
+            let (state, disarm) = (armed.clone(), disarm.clone());
+            window.connect_closure(
+                "notify::is-active",
+                false,
+                glib::closure_local!(
+                    #[watch]
+                    remove,
+                    move |w: gtk::Window, _: glib::ParamSpec| {
+                        if !w.is_active() && state.get() != Confirm::Idle {
+                            disarm(remove)
+                        }
+                    }
+                ),
+            );
+        }
         remove.connect_clicked(move |b| {
             let now = Instant::now();
             let (step, next) = confirm_step(armed.get(), now);
@@ -474,21 +503,16 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
                 Step::Arm => {
                     b.set_label("Confirmer le retrait");
                     notice.set_text("La clé 2FA sera effacée du coffre, historique compris.");
-                    let (button, state, text) = (b.downgrade(), armed.clone(), notice.downgrade());
+                    let (button, state, disarm) = (b.downgrade(), armed.clone(), disarm.clone());
                     hold(b, move || {
                         let since = Instant::now();
                         state.set(confirm_back(state.get(), since));
                         // Not confirmed in time: back to the first step, without blocking GTK.
                         glib::timeout_add_local_once(CONFIRM_WINDOW, move || {
                             if matches!(state.get(), Confirm::Ready { since: s, .. } if s == since)
+                                && let Some(b) = button.upgrade()
                             {
-                                state.set(Confirm::Idle);
-                                if let Some(b) = button.upgrade() {
-                                    b.set_label("Retirer la 2FA")
-                                }
-                                if let Some(t) = text.upgrade() {
-                                    t.set_text(EDITOR_HINT)
-                                }
+                                disarm(&b)
                             }
                         });
                     });
@@ -1158,6 +1182,23 @@ mod tests {
         assert_eq!(held_after(held, gdk::Key::space, false), 0);
         assert_eq!(held_after(0, gdk::Key::Tab, true), 0);
         assert_eq!(held_after(held, gdk::Key::Tab, false), held);
+    }
+    #[test]
+    fn key_held_through_a_focus_loss_only_arms_again() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let (_, greyed) = confirm_step(Confirm::Idle, at(0));
+        assert_eq!(greyed, Confirm::Greyed(at(0)));
+        // Focus lost at 0.5 s: disarmed, and enabling the button at 1 s does not arm it.
+        let state = confirm_back(Confirm::Idle, at(1000));
+        // Focus back at 2 s, key still down: its first repeat arms, the others wait.
+        let (step, mut state) = confirm_step(state, at(2600));
+        assert_eq!(step, Step::Arm);
+        for ms in (2640..9000).step_by(40) {
+            let (step, next) = confirm_step(state, at(ms));
+            assert_eq!(step, Step::Wait);
+            state = next;
+        }
     }
     #[test]
     fn releasing_return_keeps_keypad_enter_held() {
