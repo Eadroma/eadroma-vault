@@ -354,6 +354,17 @@ fn unlink_message(outcome: &Unlink, linked: &Path) -> String {
         ),
     }
 }
+/// Unlock screen message when the sealed copy could not be opened.
+fn open_error(failure: &device::Failure) -> &'static str {
+    match failure {
+        device::Failure::NoCopy => {
+            "Empreinte indisponible : la clé de ce PC est introuvable.\n\
+             Déverrouille avec ton mot de passe maître. \
+             « Dissocier ce PC » retire l’ancienne association."
+        }
+        device::Failure::Other => "Authentification annulée ou clé indisponible",
+    }
+}
 /// Unlinks this PC: `forget` runs the privileged helper and reports success. The marker is
 /// removed only then, so a cancelled Polkit prompt leaves the PC linked.
 fn forget_device(forget: impl FnOnce() -> bool, linked: &Path) -> Unlink {
@@ -491,6 +502,11 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
                         }
                     }
                 ),
+            );
+        } else {
+            glib::g_warning!(
+                "eadroma-vault",
+                "editor without a window: the removal stays armed when the focus is lost"
             );
         }
         remove.connect_clicked(move |b| {
@@ -743,7 +759,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let ses = s.clone();
         let message = msg.clone();
         let unlink = button("Dissocier ce PC", move || {
-            let outcome = forget_device(|| device::request("forget", None).is_some(), &linked);
+            let outcome = forget_device(|| device::request("forget", None).is_ok(), &linked);
             let text = unlink_message(&outcome, &linked);
             if outcome == Unlink::Kept {
                 message.set_text(&text);
@@ -907,7 +923,7 @@ fn start(app: &gtk::Application) {
                     let skipped = std::mem::take(&mut v.skipped);
                     let failed = biometric
                         && link.is_active()
-                        && (device::request("seal", Some(&pw)).is_none()
+                        && (device::request("seal", Some(&pw)).is_err()
                             || std::fs::write(&linked, b"linked").is_err());
                     let session = Rc::new(RefCell::new((v, pw)));
                     list(&p, session, true);
@@ -928,17 +944,40 @@ fn start(app: &gtk::Application) {
     if biometric && linked_path().exists() {
         let b = submit.clone();
         let note = label("");
-        let n = note.clone();
-        let fingerprint = button("Déverrouiller avec mon empreinte", move || {
-            if let Some(value) = device::request("open", None) {
+        // Shown only when the sealed copy is missing.
+        let unlink = gtk::Button::with_label("Dissocier ce PC");
+        unlink.set_visible(false);
+        let (n, u, field) = (note.clone(), unlink.clone(), password.clone());
+        let fingerprint = gtk::Button::with_label("Déverrouiller avec mon empreinte");
+        fingerprint.connect_clicked(move |f| match device::request("open", None) {
+            Ok(value) => {
                 supplied.replace(Some(value));
                 b.emit_clicked()
-            } else {
-                n.set_text("Authentification annulée ou clé indisponible")
+            }
+            Err(e) => {
+                n.set_text(open_error(&e));
+                if e == device::Failure::NoCopy {
+                    // It cannot work any more: the master password is the way in.
+                    f.set_visible(false);
+                    field.grab_focus();
+                    u.set_visible(true);
+                    hold(&u, || {});
+                }
+            }
+        });
+        let n = note.clone();
+        unlink.connect_clicked(move |b| {
+            // Same path as in the open vault: Polkit asks for the confirmation.
+            let linked = linked_path();
+            let outcome = forget_device(|| device::request("forget", None).is_ok(), &linked);
+            n.set_text(&unlink_message(&outcome, &linked));
+            if outcome != Unlink::Kept {
+                b.set_visible(false);
             }
         });
         panel.prepend(&fingerprint);
         panel.append(&note);
+        panel.append(&unlink);
     }
     let b = submit.clone();
     password.connect_activate(move |_| b.emit_clicked());
@@ -1321,6 +1360,14 @@ mod tests {
             forget_device(run("/usr/bin/true"), &linked),
             Unlink::Unlinked
         );
+    }
+    #[test]
+    fn missing_sealed_copy_names_the_cause_and_the_way_out() {
+        let text = open_error(&device::Failure::NoCopy);
+        assert!(text.contains("la clé de ce PC est introuvable"));
+        assert!(text.contains("mot de passe maître") && text.contains("« Dissocier ce PC »"));
+        // Cancelled or unusable key: nothing says the copy is gone.
+        assert!(!open_error(&device::Failure::Other).contains("Dissocier"));
     }
     #[test]
     fn unlink_outcome_three_cases() {
