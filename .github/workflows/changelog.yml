@@ -1,0 +1,31 @@
+name: Changelog
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: changelog-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Nom à garder stable : il peut devenir un contrôle requis.
+  changelog:
+    name: changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Script de la base, pas de la PR : une PR ne peut pas l'affaiblir pour passer.
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/changelog-check.sh
+          sparse-checkout-cone-mode: false
+      - run: bash .github/scripts/changelog-check.sh
+        env:
+          # Texte de tiers : toujours par l'environnement, jamais interpolé dans `run:`.
+          BODY: ${{ github.event.pull_request.body }}

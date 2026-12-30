@@ -88,3 +88,9 @@ bash packaging/archive.sh
 Pour vérifier le verrouillage automatique sans attendre, un build de débogage (`cargo build`) lit `EADROMA_VAULT_TEST_IDLE_SECS=visible,masqué`, en secondes, par exemple `20,10`. Cette variable est réservée aux tests : le build de production (`--release`) l’ignore et garde 5 et 2 minutes.
 
 La CI vérifie le code, exécute notamment le vecteur TOTP de la RFC 6238 et les tests de sauvegarde, puis produit une archive dans `dist/`. Les signalements de bogues doivent utiliser uniquement des données fictives.
+
+## Contribuer
+
+Chaque PR a dans sa description une section `## Changelog` : 1 ou 2 phrases en français (300 caractères au plus) sur ce qui change à l’usage, ou « Aucun changement visible ». Sinon, le contrôle `changelog` échoue. Il exécute le script de la branche de base, pas celui de la PR ; le fichier `changelog.yml`, lui, est lu dans la PR : relisez toute modification de ce fichier.
+
+La CI passe aussi shellcheck et actionlint. La mise à jour d’actionlint est manuelle, car Dependabot ne la voit pas : changez ensemble `VERSION` et `SHA256` dans `ci.yml`, avec la somme publiée dans la release.
