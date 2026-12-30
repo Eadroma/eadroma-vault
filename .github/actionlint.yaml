@@ -1,0 +1,5 @@
+paths:
+  .github/workflows/changelog-update.yml:
+    ignore:
+      # Clé documentée par GitHub, inconnue d'actionlint 1.7.12. À retirer quand il la connaîtra.
+      - 'unexpected key "queue" for "concurrency" section'
