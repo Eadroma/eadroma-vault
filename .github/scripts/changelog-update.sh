@@ -111,4 +111,4 @@ for ((try = 1; ; try++)); do
     fail "PR #$number : impossible de rejouer la ligne sur main. Rien n’est poussé ; relancez ce workflow."
   base=$(git rev-parse FETCH_HEAD)
 done
-fail "PR #$number : push refusé $TRIES fois, rien n’est poussé. Si main a un ruleset, il faut la variable de dépôt CHANGELOG_APP_ID, la clé de l’App dans l’environnement changelog et l’App en exception du ruleset."
+fail "PR #$number : push refusé $TRIES fois, rien n’est poussé. Si main a un ruleset, il faut la variable de dépôt CHANGELOG_APP_CLIENT_ID, la clé de l’App dans l’environnement changelog et l’App en exception du ruleset."
