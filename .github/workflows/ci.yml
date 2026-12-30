@@ -39,6 +39,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash .github/scripts/changelog-check_test.sh
+      - run: bash .github/scripts/changelog-update_test.sh
       - name: shellcheck
         run: |
           shellcheck --version
