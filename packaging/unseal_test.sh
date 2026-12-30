@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Teste « open » et « forget » d'eadroma-unseal sur une copie : dossier temporaire,
+# Teste « seal », « open » et « forget » d'eadroma-unseal sur une copie : dossier temporaire,
 # systemd-creds factice. Ni root, ni Polkit, ni TPM.
 set -euo pipefail
 src=$(cd "$(dirname "$0")" && pwd)
@@ -53,4 +53,14 @@ helper open
 helper forget
 [[ $code -eq 0 && ! -L "$work/sealed/vault-1000" ]] || fail "lien cassé : « forget » doit le retirer"
 
-echo "eadroma-unseal : 6 cas OK"
+# 7. « seal » sans copie existante : la recrée, et « open » la rend (réassociation).
+# « install -o root » demande root : remplacé par un simple mkdir.
+printf '#!/bin/sh\nfor d; do :; done\nmkdir -p "$d"\n' >"$work/bin/install"
+printf '#!/bin/sh\nif [ "$1" = encrypt ]; then cat; else cat "$3"; fi\n' >"$work/bin/systemd-creds"
+chmod +x "$work/bin/install"
+code=0; printf 'secret-factice-2' | PKEXEC_UID=1000 bash -p "$work/helper" seal || code=$?
+[[ $code -eq 0 && -s "$work/sealed/vault-1000" ]] || fail "seal : copie attendue, code $code"
+helper open
+[[ $code -eq 0 && $out == secret-factice-2 ]] || fail "seal puis open : secret attendu"
+
+echo "eadroma-unseal : 7 cas OK"
