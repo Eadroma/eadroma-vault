@@ -8,4 +8,6 @@ Ce qui change à l’usage, au format [Keep a Changelog](https://keepachangelog.
 
 ### Modifié
 
+- Le fichier CHANGELOG.md liste maintenant ce qui change à l'usage. Il se remplit tout seul après chaque fusion, avec la phrase écrite dans la PR. ([#43](https://github.com/Eadroma/eadroma-vault/pull/43))
+
 ### Corrigé
