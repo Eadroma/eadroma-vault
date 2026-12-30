@@ -55,8 +55,15 @@ helper forget
 
 # 7. « seal » sans copie existante : la recrée, et « open » la rend (réassociation).
 # « install -o root » demande root : remplacé par un simple mkdir.
-printf '#!/bin/sh\nfor d; do :; done\nmkdir -p "$d"\n' >"$work/bin/install"
-printf '#!/bin/sh\nif [ "$1" = encrypt ]; then cat; else cat "$3"; fi\n' >"$work/bin/systemd-creds"
+cat >"$work/bin/install" <<'SH'
+#!/bin/sh
+for d; do :; done
+mkdir -p "$d"
+SH
+cat >"$work/bin/systemd-creds" <<'SH'
+#!/bin/sh
+if [ "$1" = encrypt ]; then cat; else cat "$3"; fi
+SH
 chmod +x "$work/bin/install"
 code=0; printf 'secret-factice-2' | PKEXEC_UID=1000 bash -p "$work/helper" seal || code=$?
 [[ $code -eq 0 && -s "$work/sealed/vault-1000" ]] || fail "seal : copie attendue, code $code"
