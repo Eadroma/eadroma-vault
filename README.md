@@ -19,7 +19,7 @@ bash install.sh
 ~/.local/bin/eadroma-vault
 ```
 
-Le script installe un binaire et une entrée de menu dans votre dossier personnel. La somme de contrôle détecte une archive corrompue. Elle ne prouve pas l’identité de l’auteur.
+Le script installe un binaire et une entrée de menu dans votre dossier personnel. Sur Omarchy (`omarchy-shell` présent), l’entrée de menu lance le coffre avec `EADROMA_OMARCHY=1`. Une entrée de menu existante différente est d’abord sauvegardée en `.bak`, et le script affiche son chemin. La somme de contrôle détecte une archive corrompue. Elle ne prouve pas l’identité de l’auteur.
 
 ## Utilisation
 
