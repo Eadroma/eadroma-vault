@@ -340,15 +340,17 @@ fn unlink_outcome(forget_ok: bool, removed: std::io::Result<()>) -> Unlink {
         Err(_) => Unlink::MarkerLeft,
     }
 }
-/// Message for an unlink outcome; it names the marker path, never a secret.
-fn unlink_message(outcome: &Unlink, linked: &Path) -> String {
+/// End of the unlink message in the open vault, then on the unlock screen.
+const ASKED_NEXT_TIME: &str = "le mot de passe maître sera demandé au prochain lancement";
+const ASKED_NOW: &str = "déverrouille avec ton mot de passe maître";
+/// Message for an unlink outcome, `then` being what follows a success; it names the marker
+/// path, never a secret.
+fn unlink_message(outcome: &Unlink, linked: &Path, then: &str) -> String {
     match outcome {
         Unlink::Kept => "Dissociation annulée ou impossible · le PC reste associé".into(),
-        Unlink::Unlinked => {
-            "PC dissocié · le mot de passe maître sera demandé au prochain lancement".into()
-        }
+        Unlink::Unlinked => format!("PC dissocié · {then}"),
         Unlink::MarkerLeft => format!(
-            "Clé révoquée · le mot de passe maître sera demandé au prochain lancement. \
+            "Clé révoquée · {then}. \
              Le fichier {} n’a pas pu être supprimé : supprime-le à la main.",
             linked.display()
         ),
@@ -374,9 +376,9 @@ fn forget_device(forget: impl FnOnce() -> bool, linked: &Path) -> Unlink {
         Unlink::Kept
     }
 }
-/// Editor message for a rejected 2FA key: the field was emptied before the check.
-fn seed_error(e: &str) -> String {
-    format!("{e} · la clé saisie a été effacée")
+/// Editor message for a refused entry: both secret fields were emptied before the check.
+fn refused(e: &str) -> String {
+    format!("{e} · champs mot de passe et clé 2FA vidés")
 }
 fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     clear(panel);
@@ -408,7 +410,6 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
     panel.append(&seed);
     let msg = label(EDITOR_HINT);
     panel.append(&msg);
-    let notice = msg.clone();
     let p = panel.clone();
     let ses = session.clone();
     let (secret, key_field) = (pass.clone(), seed.clone());
@@ -420,7 +421,7 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
         pass.set_text("");
         seed.set_text("");
         if name.text().trim().is_empty() {
-            msg.set_text("Nom requis");
+            msg.set_text(&refused("Nom requis"));
             return;
         }
         let uri = if new_seed.is_empty() {
@@ -429,7 +430,7 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
             match seed_uri(&new_seed) {
                 Ok(uri) => Some(uri),
                 Err(e) => {
-                    msg.set_text(&seed_error(e));
+                    msg.set_text(&refused(e));
                     return;
                 }
             }
@@ -471,18 +472,20 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
         let p = panel.clone();
         let remove = gtk::Button::with_label("Retirer la 2FA");
         remove.add_css_class("danger");
-        // Kept apart from the other buttons: it deletes the 2FA secret.
-        remove.set_margin_top(18);
+        // Filled right above the button once armed. The empty line keeps the button apart from
+        // the others, and in place under the pointer when the text appears.
+        let warning = label("");
+        panel.append(&warning);
         // Set by the first click, which only asks for confirmation.
         let armed = Rc::new(Cell::new(Confirm::Idle));
         // Back to the first step.
         let disarm: Rc<dyn Fn(&gtk::Button)> = {
-            let (state, text) = (armed.clone(), notice.downgrade());
+            let (state, text) = (armed.clone(), warning.downgrade());
             Rc::new(move |b| {
                 state.set(Confirm::Idle);
                 b.set_label("Retirer la 2FA");
                 if let Some(t) = text.upgrade() {
-                    t.set_text(EDITOR_HINT)
+                    t.set_text("")
                 }
             })
         };
@@ -518,7 +521,7 @@ fn editor(panel: &gtk::Box, session: Session, index: Option<usize>) {
                 Step::Wait => return,
                 Step::Arm => {
                     b.set_label("Confirmer le retrait");
-                    notice.set_text("La clé 2FA sera effacée du coffre, historique compris.");
+                    warning.set_text("La clé 2FA sera effacée du coffre, historique compris.");
                     let (button, state, disarm) = (b.downgrade(), armed.clone(), disarm.clone());
                     hold(b, move || {
                         let since = Instant::now();
@@ -760,7 +763,7 @@ fn list(panel: &gtk::Box, s: Session, two: bool) {
         let message = msg.clone();
         let unlink = button("Dissocier ce PC", move || {
             let outcome = forget_device(|| device::request("forget", None).is_ok(), &linked);
-            let text = unlink_message(&outcome, &linked);
+            let text = unlink_message(&outcome, &linked, ASKED_NEXT_TIME);
             if outcome == Unlink::Kept {
                 message.set_text(&text);
             } else {
@@ -970,7 +973,7 @@ fn start(app: &gtk::Application) {
             // Same path as in the open vault: Polkit asks for the confirmation.
             let linked = linked_path();
             let outcome = forget_device(|| device::request("forget", None).is_ok(), &linked);
-            n.set_text(&unlink_message(&outcome, &linked));
+            n.set_text(&unlink_message(&outcome, &linked, ASKED_NOW));
             if outcome != Unlink::Kept {
                 b.set_visible(false);
             }
@@ -1380,10 +1383,20 @@ mod tests {
         assert_eq!(unlink_outcome(true, gone), Unlink::Unlinked);
         assert_eq!(unlink_outcome(true, denied()), Unlink::MarkerLeft);
         let linked = Path::new("/home/test/.local/share/eadroma-vault/device-linked");
-        let left = unlink_message(&Unlink::MarkerLeft, linked);
+        let left = unlink_message(&Unlink::MarkerLeft, linked, ASKED_NEXT_TIME);
         assert!(left.contains("Clé révoquée") && left.contains(&*linked.to_string_lossy()));
-        assert!(unlink_message(&Unlink::Kept, linked).contains("reste associé"));
-        assert!(unlink_message(&Unlink::Unlinked, linked).starts_with("PC dissocié"));
+        assert!(unlink_message(&Unlink::Kept, linked, ASKED_NOW).contains("reste associé"));
+        // The unlock screen already shows the field: nothing there is about the next launch.
+        for (outcome, start) in [
+            (Unlink::Unlinked, "PC dissocié · "),
+            (Unlink::MarkerLeft, "Clé révoquée · "),
+        ] {
+            let now = unlink_message(&outcome, linked, ASKED_NOW);
+            assert!(now.starts_with(&format!("{start}déverrouille avec ton mot de passe maître")));
+            assert!(!now.contains("prochain lancement"));
+            let later = unlink_message(&outcome, linked, ASKED_NEXT_TIME);
+            assert!(later.contains("prochain lancement"));
+        }
     }
     #[test]
     fn forget_leaves_the_marker_in_a_read_only_folder() {
@@ -1416,9 +1429,12 @@ mod tests {
         assert!(linked.exists());
     }
     #[test]
-    fn rejected_key_says_it_was_erased() {
-        let text = seed_error("Clé TOTP invalide");
-        assert_eq!(text, "Clé TOTP invalide · la clé saisie a été effacée");
+    fn refused_entry_says_the_secret_fields_were_emptied() {
+        for cause in ["Nom requis", "Clé TOTP invalide"] {
+            let text = refused(cause);
+            assert!(text.starts_with(cause));
+            assert!(text.contains("mot de passe") && text.ends_with("vidés"));
+        }
     }
     #[test]
     fn copied_only_when_the_copy_worked() {
