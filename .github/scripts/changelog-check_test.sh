@@ -39,7 +39,7 @@ rejects 'autres sections seulement' "$absent" $'## Quoi\nUn correctif.\n\n## Tes
 rejects 'autre niveau de titre' "$absent" $'### Changelog\nUn correctif.'
 rejects 'titre qui commence pareil' "$absent" $'## Changelog technique\nUn correctif.'
 rejects 'titre dans un bloc de code' "$absent" $'    ## Changelog\nUn correctif.'
-rejects 'espace insécable après le titre' "$absent" $'## Changelog\u00a0\nUn correctif.'
+rejects 'espace insécable après le titre' "$absent" $'## Changelog\xc2\xa0\nUn correctif.'
 rejects 'section entière en commentaire' "$absent" $'<!--\n## Changelog\nUn correctif.\n-->'
 rejects 'message exact' 'écrivez exactement « ## Changelog » seul sur une ligne' $'## Changelogs\nX'
 # Choix : Markdown accepte une tabulation après « ## », pas ce contrôle (même règle que discord-assistant).
