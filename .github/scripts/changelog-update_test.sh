@@ -81,7 +81,7 @@ opens="Le coffre s’ouvre."
 added=$(line "$opens" 7)
 
 # 1. Rubrique selon le type du titre, depuis un fichier sans aucune ligne.
-for title in 'feat: x' 'feat(ui): x' 'feat!: x' 'feat(ui)!: x' 'Feat : x'; do
+for title in 'feat: x' 'feat(ui): x' 'feat!: x' 'feat(ui)!: x' 'Feat : x' 'Feat(ui)!: x'; do
   setup; checkout; pr 7 "$title" "$(section "$opens")"; ok "$title"
   equals "$title" "${blank/'### Ajouté'/$'### Ajouté\n\n'"$added"}"
 done
@@ -140,6 +140,11 @@ ok 'texte hostile'
   fail "texte hostile : $(main)"
 [[ $out != *pirate* && $out != *touch* ]] || fail "le texte ne doit pas être affiché : $out"
 [[ -z $(find "$work" -name pwned) ]] || fail 'le texte ne doit pas être exécuté'
+
+# Un lien Markdown est recopié tel quel, sans échappement.
+linked='Voir [le guide_v2](https://example.com/guide?a=1&b=2#debut) pour la suite.'
+setup; checkout; pr 7 'feat: x' "$(section "$linked")"; ok 'lien Markdown'
+equals 'lien Markdown' "${blank/'### Ajouté'/$'### Ajouté\n\n'"$(line "$linked" 7)"}"
 
 # 6. main a bougé depuis le checkout : la ligne est rejouée, l'autre changement gardé.
 setup; checkout
