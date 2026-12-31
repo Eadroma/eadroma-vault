@@ -125,6 +125,19 @@ pr 7 'feat: x' "$(section 'Aucun changement visible, sauf sur mobile.')"; ok 'ph
 [[ $(main) == *"$(line 'Aucun changement visible, sauf sur mobile.' 7)"* ]] || fail 'phrase qui commence pareil'
 setup; checkout; pr 7 'feat: x' "$(section X)"; touch "$work/late"; ok 'API en retard'
 
+# Lignes entières de références de ticket : jamais recopiées. Mêmes cas que test/format/changelog.test.ts (discord-assistant).
+for refs in 'Closes #86' 'closed #86' 'FIXES: #12' 'Fix #12, #13' 'Resolves #1, closes #2' 'Refs #3 #4,' 'Closes Eadroma/autre#4'; do
+  setup; checkout
+  pr 7 'feat: x' "$(section "$refs")"; same "« $refs » seul" 'absente, vide ou trop longue'
+  pr 7 'feat: x' "$(section $'Aucun changement visible.\n'"$refs")"; same "aucun changement et « $refs »" 'aucun changement visible'
+  pr 7 'feat: x' "$(section "$opens"$'\n'"$refs")"; ok "phrase et « $refs »"
+  equals "phrase et « $refs »" "${blank/'### Ajouté'/$'### Ajouté\n\n'"$added"}"
+done
+for text in 'Corrige le bug #12 du récap.' 'Closes #86 et le reste.' 'Fixes 12' '#12' 'Suite de #12' 'Closes #12a' $'Closes\xc2\xa0#12' 'Prefix #12'; do
+  setup; checkout; pr 7 'feat: x' "$(section "$text")"; ok "« $text » gardé"
+  equals "« $text » gardé" "${blank/'### Ajouté'/$'### Ajouté\n\n'"$(line "$text" 7)"}"
+done
+
 # 5. Texte hostile : ni exécuté, ni affiché, une seule ligne.
 hostile=$(cat <<'FIN'
 - $(touch pwned) `touch pwned` "; touch pwned; "

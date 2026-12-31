@@ -9,6 +9,10 @@ readonly HELP="1 ou 2 phrases pour le propriétaire sur ce qui change à l’usa
 # Titre de niveau 2 : 3 espaces au plus devant, comme en Markdown (à 4, c'est un bloc de code).
 readonly HEADING='^ {0,3}## '
 readonly CHANGELOG=$HEADING$'[ \t]*changelog[ \t]*$' # comparé à la ligne en minuscules
+# Ligne entière faite de références de ticket (« Closes #1 », « Fixes #2, #3 »), comparée en minuscules.
+readonly REF='([a-z0-9_.-]+/[a-z0-9_.-]+)?#[0-9]+'
+readonly WORD='(close[sd]?|fix(e[sd])?|resolve[sd]?|refs?):?'$'[ \t]+'
+readonly REFS="^$WORD$REF("$'[ \t,]+'"($WORD)?$REF)*"$'[ \t,]*$'
 
 fail() {
   echo "::error title=Changelog::$1"
@@ -55,6 +59,8 @@ while IFS= read -r line || [[ -n $line ]]; do
     line=${line%"${line##*[![:space:]]}"}
     # Lignes d'attribution, souvent en fin de description : elles ne remplissent pas la section.
     [[ $line == '🤖 Generated with'* || $line == [Cc]o-[Aa]uthored-[Bb]y:* ]] && continue
+    # GitHub lit ces lignes pour fermer les tickets : elles ne disent rien au propriétaire.
+    [[ ${line,,} =~ $REFS ]] && continue
     [[ -z $line ]] || text+=${text:+$'\n'}$line
   fi
 done <<<"${BODY:-}"
