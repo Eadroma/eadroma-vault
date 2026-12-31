@@ -21,20 +21,20 @@ jobs:
     if: github.actor != 'github-actions[bot]' && github.actor != 'eadroma-changelog[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # CHANGELOG_APP_ID est une variable du dépôt : ce choix se fait avant que celles de l'environnement
+    # CHANGELOG_APP_CLIENT_ID est une variable du dépôt : ce choix se fait avant que celles de l'environnement
     # soient lisibles. Sans elle, nom vide : pas d'environnement, et GitHub n'en crée pas un sans règle.
     # La clé privée, elle, reste dans l'environnement, limité à main.
-    environment: ${{ vars.CHANGELOG_APP_ID && 'changelog' || '' }}
+    environment: ${{ vars.CHANGELOG_APP_CLIENT_ID && 'changelog' || '' }}
     permissions:
       contents: write # push avec github.token, dépôts sans App
       pull-requests: read # PR du commit
     steps:
       - name: Jeton de l'App
         id: app
-        if: vars.CHANGELOG_APP_ID != ''
+        if: vars.CHANGELOG_APP_CLIENT_ID != ''
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ vars.CHANGELOG_APP_ID }}
+          client-id: ${{ vars.CHANGELOG_APP_CLIENT_ID }}
           private-key: ${{ secrets.CHANGELOG_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
